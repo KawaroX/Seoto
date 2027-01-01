@@ -26,3 +26,5 @@ __pycache__/
 *.pem
 *.log
 .envrc
+
+!vendor/crates/meow-transport/src/tls/testdata/emudhra-g3-compromised.pem
