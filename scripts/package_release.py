@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tarfile
 import zipfile
 
@@ -75,6 +76,8 @@ def archive(out, version, target, exe, notices):
         raise ValueError("Expected a regular executable")
     data = exe.read_bytes()
     check_arch(data, target)
+    if target.startswith("darwin") and sys.platform == "darwin":
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(exe)], check=True)
     files = {binary: data, "example.yaml": (ROOT / "example.yaml").read_bytes(),
              "README.md": (ROOT / "README.md").read_bytes(), "THIRD_PARTY_NOTICES.txt": notices,
              "seoto.sha256": f"{sha(data)}  {binary}\n".encode()}

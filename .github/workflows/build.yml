@@ -47,6 +47,14 @@ jobs:
           cargo build --locked --profile compact
           core=target/compact/seoto
           if [[ "${{ runner.os }}" = Windows ]]; then core+=.exe; fi
+          if [[ "${{ runner.os }}" = macOS ]]; then
+            # Intel linkers can produce unsigned code. The Verge helper
+            # checks the signature before executing a bundled core.
+            if ! /usr/bin/codesign --display "$core" 2>/dev/null; then
+              /usr/bin/codesign --sign - -i io.github.kawarox.seoto --timestamp=none "$core"
+            fi
+            /usr/bin/codesign --verify --strict "$core"
+          fi
           "$core" --version
           "$core" -t -f example.yaml
           echo "SEOTO_CORE=$core" >> "$GITHUB_ENV"
