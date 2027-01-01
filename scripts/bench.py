@@ -265,18 +265,47 @@ def checksum(size):
     return crc
 
 
+def warmup(addr, server, worker):
+    server.bind((LOOPBACK, 0))
+    server.listen()
+    server.settimeout(TIMEOUT)
+    for proto in PROTO:
+        for _ in range(8):
+            with tunnel(addr, server, proto):
+                pass
+        with tunnel(addr, server, proto) as pair:
+            download(*pair, 4, worker, checksum(4))
+
+
+def idle_window(binaries, seconds):
+    """Sample the same undisturbed interval for all warmed child processes."""
+    with ExitStack() as stack, ThreadPoolExecutor(max_workers=1) as worker:
+        readers = {}
+        for name, path in binaries.items():
+            addr, read = stack.enter_context(core(name, path))
+            with socket.socket() as server:
+                warmup(addr, server, worker)
+            readers[name] = read
+        time.sleep(2)
+        before = {name: read() for name, read in readers.items()}
+        start = CLOCK()
+        time.sleep(seconds)
+        after = {name: read() for name, read in readers.items()}
+        elapsed = CLOCK() - start
+        counts = {}
+        for name in readers:
+            a, b = before[name], after[name]
+            if a.start != b.start or b.intr_wakeups < a.intr_wakeups:
+                raise RuntimeError(f"{name}: invalid wakeup counter sample")
+            counts[name] = b.intr_wakeups - a.intr_wakeups
+        return {"seconds": elapsed, "interrupt_wakeups": counts,
+                "interrupt_wakeups_per_s": {n: count / elapsed for n, count in counts.items()}}
+
+
 def run(name, path, args, expected):
     with socket.socket() as server, ThreadPoolExecutor(max_workers=1) as worker, \
             core(name, path) as (addr, read):
-        server.bind((LOOPBACK, 0))
-        server.listen()
-        server.settimeout(TIMEOUT)
-        for proto in PROTO:
-            for _ in range(8):
-                with tunnel(addr, server, proto):
-                    pass
-            with tunnel(addr, server, proto) as pair:
-                download(*pair, 4, worker, checksum(4))
+        warmup(addr, server, worker)
 
         # No polling or requests during idle. Record CPU time, not CPU%.
         time.sleep(.3)
@@ -360,6 +389,10 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--debug-log", action="store_true")
     compare_args(cli)
+    cli.add_argument("--all-cores", type=Path, nargs=2, metavar=("CLASH_RS", "MEOW"),
+                     help="add a second benchmark pair, with paths to clash-rs and meow-rs")
+    cli.add_argument("--wake-window", type=float, default=0, metavar="SECONDS",
+                     help="separate simultaneous idle sample (default: disabled)")
     cli.add_argument("--idle", type=float, default=3, help="seconds of undisturbed idle per run")
     cli.add_argument("--rounds", type=int, default=3)
     cli.add_argument("--samples", type=int, default=120, help="new tunnels per protocol per run")
@@ -373,21 +406,36 @@ def main():
         cli.error("requires macOS proc_pid_rusage")
     if not .1 <= args.idle <= 3600 or min(args.rounds, args.samples, args.mib, args.connections) < 1:
         cli.error("expected positive counts and 0.1 to 3600 seconds of idle time")
+    if args.all_cores and (args.only or args.meow):
+        cli.error("--all-cores cannot be combined with --only or --meow")
+    if args.wake_window and not .1 <= args.wake_window <= 3600:
+        cli.error("--wake-window must be 0 or between 0.1 and 3600 seconds")
     binaries = compare_paths(args)
-    names = list(binaries)
-    runs = {name: [] for name in names}
+    pairs = [list(binaries)]
+    if args.all_cores:
+        clash, meow = args.all_cores
+        binaries.update({"meow": meow.resolve(strict=True), "clash-rs": clash.resolve(strict=True)})
+        pairs.append(["meow", "clash-rs"])
+    runs = {name: [] for name in binaries}
     expected = checksum(args.mib)
-    for i in range(args.rounds):
-        for name in names if i % 2 == 0 else reversed(names):
-            print(f"round {i + 1}/{args.rounds}  {name}", file=sys.stderr, flush=True)
-            runs[name].append(run(name, binaries[name], args, expected))
+    for names in pairs:
+        for i in range(args.rounds):
+            for name in round_order(names, i):
+                print(f"round {i + 1}/{args.rounds}  {name}", file=sys.stderr, flush=True)
+                runs[name].append(run(name, binaries[name], args, expected))
     summary = {name: {k: statistics.median(row[k] for row in rows) for k in rows[0] if all(k in r for r in rows)}
                for name, rows in runs.items()}
+    extra = {}
+    if args.all_cores:
+        extra["executable_mib"] = {n: p.stat().st_size / MIB for n, p in binaries.items()}
+    if args.wake_window:
+        print(f"idle window: {args.wake_window:g}s", file=sys.stderr, flush=True)
+        extra["idle_window"] = idle_window(binaries, args.wake_window)
     print(json.dumps({
         "workload": {"rules": len(list(rules())), "idle_seconds": args.idle,
                      "connect_samples_per_protocol": args.samples,
                      "download_mib_per_protocol": args.mib, "held_connections": args.connections},
-        "median": summary, "runs": runs,
+        "median": summary, "runs": runs, **extra,
     }, indent=2))
 
 

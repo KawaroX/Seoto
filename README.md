@@ -4,49 +4,75 @@
 
 Seoto 本身不带图形界面。使用 Verge 时，订阅管理、配置合并、脚本和界面仍由 Verge 负责。Seoto 读取生成的配置文件，在本进程内完成转发，不需要后台再运行一个 mihomo。
 
-[下载最新版本](https://github.com/KawaroX/Seoto/releases/latest) · [与 mihomo 对比](#与-mihomo-对比) · [在 Verge 中快速切换](#在-verge-中快速切换) · [兼容范围](#兼容范围) · [从源码构建](#从源码构建)
+[下载最新版本](https://github.com/KawaroX/Seoto/releases/latest) · [内核对比](#内核对比) · [在 Verge 中快速切换](#在-verge-中快速切换) · [兼容范围](#兼容范围) · [从源码构建](#从源码构建)
 
-## 与 mihomo 对比
+## 内核对比
 
-两款内核均支持 Clash YAML、规则分流、策略组、Fake-IP、DoH、DoT 和 DoQ，也都支持 VLESS、Vision、REALITY、ECH 和 Hysteria2。迁移时需要核对 TUN、控制器和节点的具体参数。
+### 性能与资源占用
 
-| 项目 | [Seoto v0.1.6](https://github.com/KawaroX/Seoto/releases/tag/v0.1.6) | [mihomo v1.19.36](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36) |
-| --- | --- | --- |
-| 实现语言 | Rust | Go |
-| Clash Verge Rev | macOS 可替换 Alpha，保留稳定版 | 客户端内置 |
-| [桌面端 TUN](https://wiki.metacubex.one/config/inbound/tun/) | 仅 macOS，IPv4 | macOS、Windows、Linux，IPv4 和 IPv6 |
-| `tun.stack` | `mixed`、`lwip`，均使用 lwIP | `system`、`gvisor`、`mixed`、`mips` |
-| [VLESS XHTTP](https://github.com/MetaCubeX/mihomo/blob/v1.19.36/transport/xhttp/client.go) | HTTP/2、HTTP/3 | HTTP/1.1、HTTP/2、HTTP/3 |
-| [XHTTP 独立下行配置](https://github.com/MetaCubeX/mihomo/blob/v1.19.36/adapter/outbound/vless.go) | 不支持 `download-settings` | 分离上下行时支持 `download-settings` |
-| [WireGuard、SSH 出站](https://github.com/MetaCubeX/mihomo/blob/v1.19.36/adapter/parser.go) | 不支持 | 支持 |
-| [控制接口](https://wiki.metacubex.one/config/general/) | 本机 TCP、Unix 套接字 | TCP、TLS、Unix 套接字、Windows 命名管道 |
-| 预热后空闲物理内存 | 3.72 MiB | 17.74 MiB |
-| 保持 100 条连接时的物理内存 | 3.95 MiB | 19.38 MiB |
-| HTTP CONNECT 建连及首轮往返（P50 / P95） | 0.222 / 0.384 ms | 0.590 / 0.720 ms |
-| SOCKS5 建连及首轮往返（P50 / P95） | 0.258 / 0.454 ms | 0.632 / 0.804 ms |
-| HTTP CONNECT 回环下载吞吐 | 5,289 MiB/s | 2,337 MiB/s |
-| SOCKS5 回环下载吞吐 | 5,372 MiB/s | 3,566 MiB/s |
-| HTTP CONNECT 下载 128 MiB 的 CPU 时间 | 24.00 ms | 52.09 ms |
-| SOCKS5 下载 128 MiB 的 CPU 时间 | 23.54 ms | 43.95 ms |
+在同一台 Apple M5 Mac 上用 3,562 条合成规则测试本机回环转发。四款内核都使用 `DIRECT` 出站，关闭 TUN 和 DNS。测试未经过远程节点，结果仅反映该负载下的进程开销和本地转发性能。
 
-性能数据来自同一台 Apple M5 Mac 上的本机回环测试，使用 3,562 条合成规则和 `DIRECT` 出站。测试关闭 DNS 和 TUN，未连接远程节点。数据仅反映本地转发开销，不能据此推算真实订阅下的内存、外网速度或续航。
+| 指标 | [Seoto 0.1.6](https://github.com/KawaroX/Seoto/releases/tag/v0.1.6) | [mihomo 1.19.36](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36) | [clash-rs 0.14.1](https://github.com/oxi-proxy/clash-rs/releases/tag/v0.14.1) | [meow-rs 0.34.2](https://github.com/meow-rs/meow-rs/releases/tag/v0.34.2) |
+| :--- | ---: | ---: | ---: | ---: |
+| 可执行文件大小（MiB） | **13.29** | 60.36 | 30.29 | 13.66 |
+| 预热后空闲物理内存（MiB） | **3.72** | 17.74 | 7.42 | 6.81 |
+| 保持 100 条连接时的物理内存（MiB） | **3.95** | 19.38 | 8.20 | 10.20 |
+| 空闲中断唤醒（次/秒） | **0.00** | 7.02 | 2.25 | 0.22 |
+| HTTP CONNECT 建连及首轮往返 P50（ms） | **0.222** | 0.590 | 0.260 | 0.234 |
+| HTTP CONNECT 建连及首轮往返 P95（ms） | 0.384 | 0.720 | 0.411 | **0.375** |
+| SOCKS5 建连及首轮往返 P50（ms） | **0.258** | 0.632 | 0.285 | 0.263 |
+| SOCKS5 建连及首轮往返 P95（ms） | 0.454 | 0.804 | 0.448 | **0.432** |
+| HTTP CONNECT 下载吞吐（MiB/s） | **5,289** | 2,337 | 3,909 | 4,271 |
+| SOCKS5 下载吞吐（MiB/s） | **5,372** | 3,566 | 4,017 | 4,385 |
+| HTTP CONNECT 下载 128 MiB 的 CPU 时间（ms） | **24.00** | 52.09 | 46.29 | 40.87 |
+| SOCKS5 下载 128 MiB 的 CPU 时间（ms） | **23.54** | 43.95 | 45.80 | 39.52 |
+
+内存、延迟、吞吐和 CPU 时间取四轮中位数。唤醒次数单独测量一次，四个进程在同一段 60 秒空闲期内分别记录到 0、421、135、13 次中断唤醒。零次仅表示该时段内计数未增加。实际 TUN 内存、外网速度和电池续航需在相应场景下测量。
 
 <details>
 <summary>测试条件与复现方法</summary>
 
-macOS 27.3，arm64。使用 Seoto 的 `compact` 构建和 Clash Verge Rev 内置的稳定版 mihomo（`with_gvisor`）。两款内核交替启动，每轮使用独立进程和临时目录，表中取四轮结果的中位数。
-
+- macOS 27.3，arm64。Seoto 使用 `compact` 构建，mihomo 使用 Clash Verge Rev 内置稳定版（`with_gvisor`），clash-rs 和 meow-rs 使用上表所列版本的 macOS ARM64 发布包。文件大小按解压后的可执行文件计算。
+- Seoto 与 mihomo 一组，clash-rs 与 meow-rs 一组。每组按轮次交换运行顺序，每次启动独立进程，使用临时配置。若操作系统无法分配本地端口，该轮作废，端口释放后重新测量。
 - 内存取 macOS 进程的 `phys_footprint`。预热后静置 5 秒采样。完成传输测试后，再同时保持 50 条 HTTP CONNECT 和 50 条 SOCKS5 空闲连接采样。
 - 每轮每种协议新建 120 条隧道。计时从连接本地代理开始，包含协议握手和一次 4 字节请求、应答。吞吐按单条隧道连续下载 128 MiB 计算，接收端校验完整数据。CPU 时间为下载期间内核进程消耗的用户态和系统态 CPU 时间之和。
+- 中断唤醒取 `proc_pid_rusage` 的 `ri_interrupt_wkups` 增量除以实际采样秒数。四个进程预热完成后静置 2 秒，再开始计时。采样期间不轮询控制器。
 
-在仓库根目录构建后运行 [回环基准](scripts/bench.py) 和 [控制接口对照](scripts/mihomo_check.py)。两项测试默认读取标准安装路径下的稳定版 mihomo，也可用 `--mihomo` 指定可执行文件。
+在仓库根目录[构建 Seoto](#从源码构建) 后运行[回环基准](scripts/bench.py)。将 `--all-cores` 后的两个路径分别换成 clash-rs、meow-rs 的可执行文件路径。默认使用标准安装路径下的 mihomo，也可用 `--mihomo` 指定路径。
 
 ```fish
-python3 scripts/bench.py --seoto target/compact/seoto --rounds 4 --idle 5
-python3 scripts/mihomo_check.py --seoto target/compact/seoto
+python3 scripts/bench.py --seoto target/compact/seoto --all-cores ./clash-rs ./meow --rounds 4 --idle 5 --wake-window 60
 ```
 
 </details>
+
+### 功能与兼容性
+
+| 功能 | Seoto | mihomo | clash-rs | meow-rs |
+| --- | --- | --- | --- | --- |
+| 实现语言 | Rust | Go | Rust | Rust |
+| Clash YAML | 支持 | 支持 | 支持 | 支持 |
+| VLESS / REALITY | 支持 | 支持 | 支持 | 支持 |
+| XTLS Vision | 支持 | 支持 | 支持 | 支持 |
+| VLESS XHTTP / HTTP/2 | 支持 | 支持 | 仅 HTTP/2 POST 流式传输 | 支持 |
+| VLESS XHTTP / HTTP/3 | 支持 | 支持 | 不支持 | 支持，需 `xhttp-h3` |
+| VLESS ECH | 支持 | 支持 | 未确认 | 支持 |
+| Hysteria2 | 支持 | 支持 | 支持 | 支持 |
+| TUIC v5 | 支持 | 支持 | 支持 | 支持 |
+| WireGuard 出站 | 不支持 | 支持 | 支持 | 支持 |
+| Fake-IP | 支持 | 支持 | 支持 | 支持 |
+| macOS TUN | 仅 IPv4 | 支持 | 支持 | 支持 |
+| Windows TUN | 不支持 | 支持 | 支持 | 支持 |
+| Linux TUN | 不支持 | 支持 | 支持 | 支持 |
+| Windows 控制器命名管道 | 不支持 | 支持 | 支持 | 支持 |
+| mihomo 兼容模式 | `--mihomo-compat`，支持按文件名启用 | 原生 | `--compatibility` | `--mihomo-compat`，适配 Unix 控制器 |
+| Clash Verge Rev | macOS 可替换 Alpha | 客户端内置 | 官方文档推荐使用兼容分支 | 可适配启动参数，按文件名启用需 `mihomo-bundle` |
+
+功能范围依据上述版本的源码、发布说明和文档整理。具体支持取决于编译选项和配置。表中各项独立列出，未逐一验证所有协议组合。`未确认` 表示缺少足够依据。
+
+- mihomo 的 [XHTTP 传输](https://github.com/MetaCubeX/mihomo/blob/v1.19.36/transport/xhttp/client.go)、[TUN 协议栈](https://wiki.metacubex.one/config/inbound/tun/)和[控制器配置](https://wiki.metacubex.one/config/general/)。
+- clash-rs 的 [XHTTP 参数](https://docs.oxi-proxy.dev/clash/en/config/types/)、[TUN](https://docs.oxi-proxy.dev/clash/en/config/tun/) 和 [Verge 适配说明](https://docs.oxi-proxy.dev/clash/en/quick-start/gui/)。
+- meow-rs 的 [TUN](https://github.com/meow-rs/meow-rs/blob/v0.34.2/docs/tun.md)、[VLESS XHTTP over HTTP/3](https://github.com/meow-rs/meow-rs/pull/1316) 和 [mihomo 启动器兼容](https://github.com/meow-rs/meow-rs/pull/1317)。
 
 ## 选择下载包
 
@@ -152,7 +178,8 @@ macOS 发布包未做 Apple 公证。如果系统拦截、安装路径不一致�
 
 ### 从 mihomo 迁移时需要注意
 
-- Seoto 实现了部分 mihomo 命令行和 API 约定。以 `mihomo`、`verge-mihomo`、`verge-mihomo-alpha` 为文件名启动时自动使用兼容模式，也可以显式传入 `--mihomo-compat`。此模式会采用配置里的 LAN 和 TUN 设置。首次检查推荐用 `--verge -t`。
+- Seoto 实现了部分 mihomo 命令行和 API 约定。以 `mihomo`、`verge-mihomo`、`verge-mihomo-alpha` 或对应的 `.exe` 文件名启动时自动使用兼容模式，也可以显式传入 `--mihomo-compat` 或 `--compatibility`。非隔离运行时，该模式采用配置里的 LAN 和 TUN 设置。首次检查推荐用 `--verge -t`。
+- Seoto 的 VLESS XHTTP 支持 HTTP/2、HTTP/3，暂不支持仅限 HTTP/1.1 的配置或 [`download-settings` 独立下行参数](https://github.com/MetaCubeX/mihomo/blob/v1.19.36/adapter/outbound/vless.go)。[WireGuard 和 SSH 出站](https://github.com/MetaCubeX/mihomo/blob/v1.19.36/adapter/parser.go)也尚未接入。
 - 独立模式需要 `--allow-lan` 配合配置才能开放局域网代理。macOS 独立启用 TUN 需要配置、`--tun` 及相应系统权限。不要同时启用两个接管默认路由的 TUN。
 - TCP 控制器仅接受回环地址并要求非空 `secret`。Unix 套接字使用绝对路径并限制访问者。Seoto 的本地状态文件以 `.seoto-` 开头，和 mihomo 的持久化数据分别保存。
 - [控制接口对照测试](scripts/mihomo_check.py)中，五组规则启停用例的路由结果、命中次数和响应状态一致。同一测试配置下，Seoto 的 `/configs` 响应缺少 `tun.inet6-address`，另有 `global-ua`、`ipv6`、`tun.auto-route`、`tun.dns-hijack` 和 `tun.stack` 五项返回值不同。其他配置和接口仍需逐项验证。
