@@ -19,6 +19,8 @@ mod tuic_server;
 mod tun;
 mod udp;
 mod verge;
+#[cfg(windows)]
+mod win_fs;
 
 use anyhow::{Context, Result, bail, ensure};
 use engine::Engine;
@@ -103,7 +105,14 @@ fn args() -> Result<Option<Options>> {
         .is_some_and(|name| {
             matches!(
                 name.to_str(),
-                Some("mihomo" | "verge-mihomo" | "verge-mihomo-alpha")
+                Some(
+                    "mihomo"
+                        | "verge-mihomo"
+                        | "verge-mihomo-alpha"
+                        | "mihomo.exe"
+                        | "verge-mihomo.exe"
+                        | "verge-mihomo-alpha.exe"
+                )
             )
         });
     let mut args = std::env::args().skip(1);
@@ -157,7 +166,18 @@ profile LAN and TUN settings and enables Verge controller conventions."
     }
     if opt.verge {
         ensure!(opt.file.is_none(), "use either --verge or -f");
-        opt.file=Some(PathBuf::from(std::env::var_os("HOME").context("missing HOME")?).join("Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"));
+        #[cfg(target_os = "macos")]
+        let data = PathBuf::from(std::env::var_os("HOME").context("missing HOME")?)
+            .join("Library/Application Support");
+        #[cfg(windows)]
+        let data = PathBuf::from(std::env::var_os("APPDATA").context("missing APPDATA")?);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|v| v.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".local/share")))
+            .context("missing XDG_DATA_HOME or HOME")?;
+        opt.file = Some(data.join("io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"));
         opt.isolated.get_or_insert(17890);
     }
     if opt.compat && opt.isolated.is_none() {

@@ -306,6 +306,25 @@ pub struct Sites {
 }
 pub(crate) type FileIdentity = (u64, u64, u64, i64, i64);
 
+pub(crate) fn file_identity(m: &std::fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (
+            m.creation_time(),
+            m.last_write_time(),
+            m.len(),
+            i64::from(m.file_attributes()),
+            0,
+        )
+    }
+}
+
 fn attribute(entry: &[u8], key: &str) -> Result<bool> {
     let mut domain = Fields(entry);
     while let Some((tag, bytes, _)) = domain.next()? {
@@ -329,11 +348,10 @@ impl Sites {
     }
 
     pub fn configured(root: &Path, loader: Loader, matcher: Matcher) -> Result<Self> {
-        use std::os::unix::fs::MetadataExt;
         let file = File::open(root.join("geosite.dat")).context("cannot open geosite.dat")?;
         let m = file.metadata()?;
         ensure!(m.is_file() && m.len() > 0, "invalid geosite.dat");
-        let identity = (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        let identity = file_identity(&m);
         // SAFETY: reloads atomically replace the immutable file. All lookups
         // of this generation and the identity use the same open descriptor.
         let scan = unsafe { Mmap::map(&file)? };

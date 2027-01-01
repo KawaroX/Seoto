@@ -19,15 +19,21 @@ use std::{
     fs::{File, Metadata, OpenOptions},
     hash::{BuildHasher, RandomState},
     io,
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::{AsRawFd, FromRawFd},
-    },
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 use tokio::io::{AsyncWriteExt, BufWriter};
+
+#[cfg(unix)]
+use std::os::unix::{
+    fs::{MetadataExt, OpenOptionsExt},
+    io::{AsRawFd, FromRawFd},
+};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{Pending, directory, existing};
 
 const HOUR: Duration = Duration::from_secs(3600);
 const LIMIT: u64 = 128 << 20;
@@ -433,6 +439,7 @@ fn validate(kind: Kind, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn directory(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .read(true)
@@ -440,6 +447,7 @@ fn directory(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
+#[cfg(unix)]
 fn open(dir: &File, name: &CStr, flags: i32) -> Result<File> {
     // SAFETY: all names are single components, the parent descriptor stays
     // live, and a successful openat returns a fresh owning descriptor.
@@ -457,6 +465,7 @@ fn open(dir: &File, name: &CStr, flags: i32) -> Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
 fn existing(dir: &File, name: &CStr) -> Result<Metadata> {
     let m = open(dir, name, libc::O_RDONLY)?.metadata()?;
     ensure!(m.is_file(), "Geo database must be a regular file");
@@ -464,9 +473,10 @@ fn existing(dir: &File, name: &CStr) -> Result<Metadata> {
 }
 
 fn stamp(m: &Metadata) -> super::FileIdentity {
-    (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+    super::file_identity(m)
 }
 
+#[cfg(unix)]
 fn swap(dir: &File, a: &CStr, b: &CStr) -> io::Result<()> {
     let fd = dir.as_raw_fd();
     // SAFETY: both live C strings are single names under the open directory.
@@ -493,6 +503,7 @@ fn swap(dir: &File, a: &CStr, b: &CStr) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 struct Pending {
     dir: Arc<File>,
     dest: &'static CStr,
@@ -504,6 +515,7 @@ struct Pending {
     committed: bool,
 }
 
+#[cfg(unix)]
 impl Pending {
     fn new(dir: Arc<File>, kind: Kind, old: &Metadata) -> Result<(Self, File)> {
         let temp = CString::new(format!(
@@ -563,6 +575,7 @@ impl Pending {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Pending {
     fn drop(&mut self) {
         if self.swapped && !self.committed {

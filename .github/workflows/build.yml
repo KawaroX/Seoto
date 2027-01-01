@@ -1,0 +1,67 @@
+name: Build Seoto
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        type: choice
+        description: Native build target
+        options: [all, linux-amd64, linux-arm64, windows-amd64, darwin-amd64, darwin-arm64]
+        default: all
+permissions:
+  contents: read
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-amd64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: windows-amd64, runner: windows-2025 }
+          - { target: darwin-amd64, runner: macos-15-intel }
+          - { target: darwin-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      CARGO_TERM_COLOR: never
+      CARGO_NET_RETRY: '4'
+    steps:
+      - uses: actions/checkout@v4
+        if: inputs.target == 'all' || inputs.target == matrix.target
+        with:
+          persist-credentials: false
+      - name: Windows native prerequisites
+        if: runner.os == 'Windows' && (inputs.target == 'all' || inputs.target == matrix.target)
+        shell: pwsh
+        run: |
+          if (!(Get-Command nasm -ErrorAction SilentlyContinue)) { choco install nasm --yes --no-progress }
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Linux native prerequisites
+        if: runner.os == 'Linux' && (inputs.target == 'all' || inputs.target == matrix.target)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config libssl-dev
+      - name: Build and test without a subscription
+        if: inputs.target == 'all' || inputs.target == matrix.target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          cargo build --locked --profile compact
+          core=target/compact/seoto
+          if [[ "${{ runner.os }}" = Windows ]]; then core+=.exe; fi
+          "$core" --version
+          "$core" -t -f example.yaml
+          python3 scripts/smoke.py --seoto "$core"
+      - uses: actions/upload-artifact@v4
+        if: inputs.target == 'all' || inputs.target == matrix.target
+        with:
+          name: seoto-${{ matrix.target }}
+          path: |
+            target/compact/seoto
+            target/compact/seoto.exe
+          if-no-files-found: error
+          retention-days: 7

@@ -2,6 +2,7 @@
 //! slots remain in the lookup path. Downloaded bytes are published separately,
 //! after the complete candidate (including its transports) has been validated.
 mod bootstrap;
+#[cfg_attr(windows, path = "providers/windows_cache.rs")]
 mod cache;
 mod checks;
 mod conditional;

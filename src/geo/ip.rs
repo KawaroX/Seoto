@@ -10,7 +10,6 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs::File,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    os::unix::fs::MetadataExt,
     path::Path,
     sync::Arc,
 };
@@ -140,7 +139,7 @@ pub fn country(
     ensure!(m.is_file() && m.len() > 0, "invalid country database");
     let id = Identity {
         dat,
-        file: (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()),
+        file: super::file_identity(&m),
     };
     // SAFETY: the operator replaces immutable databases using atomic rename.
     // Metadata and bytes come from the same descriptor, also during a reload.

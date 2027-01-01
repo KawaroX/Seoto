@@ -3,12 +3,13 @@
 use crate::{Engine, Options, control, engine::Profile, flows, inbound, proxies, tun, verge};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io::{Read, Write},
     net::SocketAddr,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, RwLock, atomic::Ordering},
     time::Duration,
@@ -21,6 +22,9 @@ use tokio::{
 
 const MAX: usize = 32 * 1024 * 1024;
 fn read(path: &Path) -> Result<String> {
+    #[cfg(windows)]
+    let f = crate::win_fs::open_file(path).context("cannot open configuration")?;
+    #[cfg(unix)]
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -161,10 +165,14 @@ fn configure(p: &mut Profile, opts: &Options) -> Result<()> {
     }
     if let Some(name) = &mut p.interface_name {
         *name = name.trim().to_string();
+        #[cfg(windows)]
+        ensure!(name.is_empty(), "interface-name is unavailable on Windows");
+        #[cfg(unix)]
         ensure!(
             !name.contains('\0') && name.len() < libc::IFNAMSIZ,
             "invalid interface-name"
         );
+        #[cfg(unix)]
         if !opts.offline && !name.is_empty() {
             let c = std::ffi::CString::new(name.as_str())?;
             // SAFETY: c is a valid NUL-terminated name for the duration of the call.
@@ -282,11 +290,10 @@ struct Snapshot {
 impl Snapshot {
     fn new(root: &Path, text: &str) -> Self {
         use sha2::Digest;
-        use std::os::unix::fs::MetadataExt;
         let files = ["Country.mmdb", "geosite.dat", "geoip.dat"].map(|name| {
             fs::metadata(root.join(name))
                 .ok()
-                .map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+                .map(|m| crate::geo::file_identity(&m))
         });
         Self {
             profile: sha2::Sha256::digest(text.as_bytes()).into(),
@@ -1156,11 +1163,10 @@ async fn restore(e: &Engine, choices: Choices) {
 }
 fn persist(root: &Path, e: &Engine) -> Result<()> {
     let temp = root.join(format!(".seoto-selected-{}.tmp", std::process::id()));
-    let mut f = OpenOptions::new()
-        .mode(0o600)
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut f = options.write(true).create_new(true).open(&temp)?;
     let result = (|| {
         f.write_all(&serde_json::to_vec(&choices(e))?)?;
         fs::rename(&temp, root.join(".seoto-selected.json"))?;
@@ -1263,9 +1269,16 @@ pub async fn run(opts: Options, secondary: Option<tokio::runtime::Handle>) -> Re
         geo_reschedule: Default::default(),
         geo_busy: Mutex::new(()),
     });
+    #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    #[cfg(unix)]
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    #[cfg(windows)]
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    #[cfg(windows)]
+    let mut term = tokio::signal::windows::ctrl_break()?;
     {
         let mut d = runtime.driver.lock().await;
         runtime.install(&mut d, engine, p, checks).await?;
@@ -1289,10 +1302,14 @@ pub async fn run(opts: Options, secondary: Option<tokio::runtime::Handle>) -> Re
     };
     tokio::pin!(server);
     let result = loop {
+        #[cfg(unix)]
+        let reload = hup.recv();
+        #[cfg(windows)]
+        let reload = std::future::pending::<()>();
         tokio::select! {
             _=term.recv()=>break Ok(()),
             _=interrupt.recv()=>break Ok(()),
-            _=hup.recv()=>{let app=runtime.clone();tokio::spawn(async move{if app.reload(None,None,false).await.is_err(){control::log("error",||"SIGHUP reload failed".into());}});},
+            _=reload=>{let app=runtime.clone();tokio::spawn(async move{if app.reload(None,None,false).await.is_err(){control::log("error",||"SIGHUP reload failed".into());}});},
             Some(e)=errors.recv()=>break Err(e),
             r=&mut server=>break r,
         }
