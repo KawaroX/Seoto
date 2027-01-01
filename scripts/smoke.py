@@ -10,6 +10,7 @@ import base64
 import errno
 import http.client
 import json
+import os
 import secrets
 import select
 import socket
@@ -365,8 +366,15 @@ rules:
   - IP-CIDR,127.0.0.1/32,DIRECT,no-resolve
   - MATCH,REJECT
 """)
+        env = {"HOME": root, "PATH": os.defpath}
+        if os.name == "nt":
+            # Winsock expands %SystemRoot% when loading its service providers.
+            # Keep the test independent of the user's profile and proxy settings.
+            system = os.environ["SystemRoot"]
+            env.update(SystemRoot=system, WINDIR=system, USERPROFILE=root,
+                       TEMP=root, TMP=root, PATH=os.path.join(system, "System32"))
         child = subprocess.Popen([str(binary), "-f", str(config)], cwd=root,
-                                 env={"HOME": root, "PATH": "/usr/bin:/bin"},
+                                 env=env,
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + WAIT
