@@ -34,7 +34,7 @@ cd seoto-v0.1.6-darwin-arm64
 ./seoto --version
 ```
 
-## 先试用，不改系统设置
+## 独立运行与配置校验
 
 已经在使用 Clash Verge Rev 的用户，可以让 Seoto 读取本机生成的配置。第一条命令离线校验，第二条命令在前台启动独立的代理端口。Windows 将文件名换成 `seoto.exe`。
 
