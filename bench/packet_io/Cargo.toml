@@ -1,0 +1,12 @@
+[workspace]
+[package]
+name = "seoto-packet-io"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "seoto-packet-io"
+
+[dependencies]
+libc = "0.2"
+lwip = {package="meow-lwip", path="../../vendor/crates/meow-lwip", features=["libc-malloc"]}
+tokio = {version="1", features=["macros","rt-multi-thread","time"]}

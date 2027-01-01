@@ -1,0 +1,1043 @@
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io::{self, Write};
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+#[cfg(test)]
+use tokio::net::UdpSocket;
+use tokio::time::Sleep;
+
+use super::crypt::Crypt;
+use super::fec::{FecDecoder, FecEncoder, FEC_HEADER_SIZE_PLUS2, TYPE_DATA, TYPE_PARITY};
+use super::kcp_go as kcp;
+use super::{KcpConfig, MTU_LIMIT};
+use tracing::trace;
+
+/// Pre-reserves crypt + FEC prefix and AEAD capacity so `encode_packet` seals in place.
+struct PacketSink {
+    queue: VecDeque<Vec<u8>>,
+    prefix_len: usize,
+    aead_overhead: usize,
+}
+
+impl PacketSink {
+    const CAP: usize = 512;
+
+    fn new(prefix_len: usize, aead_overhead: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            prefix_len,
+            aead_overhead,
+        }
+    }
+}
+
+impl Write for PacketSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Each write is one wire datagram; drop when full (KCP retransmits).
+        if self.queue.len() >= Self::CAP {
+            trace!("kcp: output sink full — datagram dropped (KCP retransmits)");
+            return Ok(buf.len());
+        }
+        let mut pkt = Vec::with_capacity(self.prefix_len + buf.len() + self.aead_overhead);
+        pkt.resize(self.prefix_len, 0);
+        pkt.extend_from_slice(buf);
+        self.queue.push_back(pkt);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn classify_udp_send_error(e: &io::Error) -> UdpSendErr {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => UdpSendErr::RetryLater,
+        io::ErrorKind::OutOfMemory => UdpSendErr::DropAndBackoff,
+        _ => {
+            if is_enobufs(e.raw_os_error()) {
+                return UdpSendErr::DropAndBackoff;
+            }
+            UdpSendErr::Fatal
+        }
+    }
+}
+
+fn is_enobufs(raw: Option<i32>) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const ENOBUFS: i32 = 105;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const ENOBUFS: i32 = 55;
+    #[cfg(target_os = "windows")]
+    const ENOBUFS: i32 = 10055;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "windows"
+    )))]
+    const ENOBUFS: i32 = -1;
+    raw.is_some_and(|code| code == ENOBUFS)
+}
+
+enum UdpSendErr {
+    RetryLater,
+    DropAndBackoff,
+    Fatal,
+}
+
+fn now_ms() -> u32 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let epoch = EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis() as u32
+}
+
+pub use crate::datagram::SocketIo;
+
+const RX_BUDGET: usize = 64;
+
+/// Caps poll passes per call to prevent peer-driven starvation.
+const MAX_POLL_PASSES: usize = 16;
+
+/// KCP stream over UDP; advances only while polled.
+pub struct KcpStream {
+    socket: Box<dyn SocketIo>,
+    kcp: kcp::Kcp<PacketSink>,
+    crypt: Crypt,
+    fec_enc: Option<FecEncoder>,
+    fec_dec: FecDecoder,
+    outbox: VecDeque<Vec<u8>>,
+    inbox: VecDeque<u8>,
+    timer: Pin<Box<Sleep>>,
+    udp_buf: Vec<u8>,
+    recv_scratch: Vec<u8>,
+    dead: bool,
+    /// Bytes/sec (0 = unlimited).
+    rate_limit: u64,
+    rate_tokens: f64,
+    rate_last: Instant,
+    ack_nodelay: bool,
+    /// Cross-direction waker slots to avoid lost wakeups under `tokio::io::split` (socket/timer hold one waker).
+    read_park: Mutex<Option<Waker>>,
+    write_park: Mutex<Option<Waker>>,
+}
+
+impl KcpStream {
+    pub fn connect(socket: Box<dyn SocketIo>, conv: u32, config: &KcpConfig) -> io::Result<Self> {
+        socket.apply_socket_options(
+            config.sock_buf as usize,
+            config.dscp.min(u8::MAX as u32) as u8,
+        );
+        let crypt = Crypt::new(&config.crypt, config.key.as_bytes())?;
+
+        let mut header_size = crypt.header_size();
+        let fec_enc = FecEncoder::new(config.data_shard, config.parity_shard, header_size);
+        if fec_enc.is_some() {
+            header_size += FEC_HEADER_SIZE_PLUS2;
+        }
+        // Always construct decoder so FEC autotune can latch onto FEC-enabled peers.
+        let fec_dec = FecDecoder::new(config.data_shard, config.parity_shard);
+
+        let mut kcp =
+            kcp::Kcp::new_stream(conv, PacketSink::new(header_size, crypt.aead_overhead()));
+        kcp.set_nodelay(
+            config.nodelay != 0,
+            // Clamp >= 10ms so `kcp.check` cannot hot-spin on 0.
+            config.interval.clamp(10, 5000) as i32,
+            config.resend,
+            config.nc != 0,
+        );
+        kcp.set_wndsize(config.snd_wnd, config.rcv_wnd);
+        let overhead = header_size + crypt.aead_overhead();
+        let mtu = (config.mtu as usize)
+            .min(MTU_LIMIT)
+            .min(socket.mtu_hint().unwrap_or(MTU_LIMIT));
+        if mtu <= overhead {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("kcp: mtu {mtu} leaves no room for {overhead}B overhead"),
+            ));
+        }
+        kcp.set_mtu(mtu - overhead).map_err(io::Error::other)?;
+        kcp.set_maximum_resend_times(20);
+        // Seed KCP clock before first `input`/`flush`.
+        kcp.update(now_ms()).map_err(io::Error::other)?;
+
+        Ok(Self {
+            socket,
+            kcp,
+            crypt,
+            fec_enc,
+            fec_dec,
+            outbox: VecDeque::new(),
+            inbox: VecDeque::new(),
+            timer: Box::pin(tokio::time::sleep(Duration::from_millis(0))),
+            udp_buf: vec![0u8; MTU_LIMIT],
+            recv_scratch: Vec::new(),
+            dead: false,
+            rate_limit: config.rate_limit,
+            rate_tokens: config.rate_limit as f64,
+            rate_last: Instant::now(),
+            ack_nodelay: config.ack_nodelay,
+            read_park: Mutex::new(None),
+            write_park: Mutex::new(None),
+        })
+    }
+
+    fn progress(&self) {
+        for slot in [&self.read_park, &self.write_park] {
+            let w = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(w) = w {
+                w.wake();
+            }
+        }
+    }
+
+    fn park(&self, slot: &Mutex<Option<Waker>>, cx: &Context<'_>) {
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cx.waker().clone());
+    }
+
+    /// Combines `cx.waker()` with the opposite half's parked waker so neither half clobbers single-waker socket/timer slots.
+    fn fanout_waker(&self, other: &Mutex<Option<Waker>>, cx: &Context<'_>) -> Option<Waker> {
+        let guard = other
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::record_io::fanout_waker_for(guard.as_ref(), cx)
+    }
+
+    fn pump(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        let now = now_ms();
+        if let Err(e) = self.kcp.update(now) {
+            return Err(io::Error::other(format!("kcp update: {e}")));
+        }
+        // Flush immediately when `resendts` is due before `ts_flush`, else `update` spins at 0ms.
+        if self.kcp.check(now) == 0 {
+            self.kcp.flush().map_err(io::Error::other)?;
+        }
+        if self.kcp.is_dead_link() {
+            self.dead = true;
+            self.progress();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "kcp: link dead (resend limit exceeded)",
+            ));
+        }
+
+        self.drain_sink();
+
+        if self.rate_limit > 0 {
+            let dt = self.rate_last.elapsed().as_secs_f64();
+            self.rate_last = Instant::now();
+            self.rate_tokens =
+                (self.rate_tokens + dt * self.rate_limit as f64).min(self.rate_limit as f64);
+        }
+
+        let mut sent = false;
+        while let Some(pkt) = self.outbox.front() {
+            // Allow single-packet overdraw so a small bucket cannot deadlock.
+            if self.rate_limit > 0 && self.rate_tokens <= 0.0 {
+                break;
+            }
+            match self.socket.poll_send(cx, pkt) {
+                Poll::Ready(Ok(_)) => {
+                    let pkt = self.outbox.pop_front().unwrap();
+                    sent = true;
+                    if self.rate_limit > 0 {
+                        self.rate_tokens -= pkt.len() as f64;
+                    }
+                }
+                Poll::Ready(Err(e)) => match classify_udp_send_error(&e) {
+                    UdpSendErr::RetryLater => break,
+                    UdpSendErr::DropAndBackoff => {
+                        trace!("kcp: transient UDP send error ({e}); dropping datagram for KCP retransmit");
+                        let _ = self.outbox.pop_front();
+                        break;
+                    }
+                    UdpSendErr::Fatal => {
+                        self.progress();
+                        return Err(e);
+                    }
+                },
+                Poll::Pending => break,
+            }
+        }
+
+        // Cap timer wait to rate-bucket refill when outbox is throttled.
+        let mut wait = self.kcp.check(now);
+        if self.rate_limit > 0 && self.rate_tokens <= 0.0 && !self.outbox.is_empty() {
+            let refill_ms = (-self.rate_tokens / self.rate_limit as f64 * 1000.0)
+                .ceil()
+                .max(1.0) as u32;
+            wait = wait.min(refill_ms);
+        }
+        self.timer
+            .as_mut()
+            .reset(tokio::time::Instant::now() + Duration::from_millis(wait as u64));
+        // Wake peer only when outbox drained; unconditional wake ping-pongs parked tasks.
+        if sent {
+            self.progress();
+        }
+        Ok(())
+    }
+
+    fn drain_sink(&mut self) {
+        while let Some(buf) = self.kcp.output_mut().queue.pop_front() {
+            self.encode_packet(buf);
+        }
+    }
+
+    fn encode_packet(&mut self, mut buf: Vec<u8>) {
+        const OUTBOX_CAP: usize = 512;
+        if self.outbox.len() >= OUTBOX_CAP {
+            trace!("kcp: outbox full — datagram dropped (KCP retransmits)");
+            return;
+        }
+        if let Some(enc) = &mut self.fec_enc {
+            // 500ms = upstream maxFECEncodeLatency.
+            let parity = enc.encode(&mut buf, 500);
+            self.crypt.seal(&mut buf);
+            self.outbox.push_back(buf);
+            for mut p in parity {
+                self.crypt.seal(&mut p);
+                self.outbox.push_back(p);
+            }
+        } else {
+            self.crypt.seal(&mut buf);
+            self.outbox.push_back(buf);
+        }
+    }
+
+    fn input_decrypted(&mut self, range: std::ops::Range<usize>) {
+        // Set clock without flushing so inbound ACKs land before RTOs fire.
+        self.kcp.set_current(now_ms());
+        let pkt = &self.udp_buf[range];
+        if pkt.len() >= 6 {
+            let flag = u16::from_le_bytes(pkt[4..6].try_into().unwrap());
+            match flag {
+                TYPE_DATA | TYPE_PARITY => {
+                    if pkt.len() < FEC_HEADER_SIZE_PLUS2 {
+                        return;
+                    }
+                    // Only raw data shards are regular packets; parity-rebuilt payloads are FEC.
+                    if flag == TYPE_DATA {
+                        let _ =
+                            self.kcp
+                                .input(&pkt[FEC_HEADER_SIZE_PLUS2..], true, self.ack_nodelay);
+                    }
+                    for r in self.fec_dec.decode(pkt) {
+                        if r.len() >= 2 {
+                            let sz = u16::from_le_bytes(r[..2].try_into().unwrap()) as usize;
+                            if sz >= 2 && sz <= r.len() {
+                                let _ = self.kcp.input(&r[2..sz], false, self.ack_nodelay);
+                            }
+                        }
+                    }
+                    self.drain_sink();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let _ = self.kcp.input(pkt, true, self.ack_nodelay);
+        // Drain immediately so inbound-triggered ACKs don't overflow PacketSink.
+        self.drain_sink();
+    }
+
+    fn poll_inbound(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut got = false;
+        let mut hit_budget = true;
+        for _ in 0..RX_BUDGET {
+            let mut rb = ReadBuf::new(&mut self.udp_buf);
+            match self.socket.poll_recv(cx, &mut rb) {
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        continue;
+                    }
+                    if let Ok(range) = self.crypt.open_in_place(&mut self.udp_buf[..n]) {
+                        self.input_decrypted(range);
+                        got = true;
+                    }
+                }
+                Poll::Ready(Err(e)) => {
+                    self.progress();
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => {
+                    hit_budget = false;
+                    break;
+                }
+            }
+        }
+
+        // Cap inbox at one receive window (rcv_wnd * mss).
+        let inbox_cap = (self.kcp.rcv_wnd() as usize)
+            .saturating_mul(self.kcp.mss())
+            .max(self.kcp.mss());
+        while self.inbox.len() < inbox_cap {
+            let Ok(want) = self.kcp.peeksize() else { break };
+            // Pop 0-byte PUSHes too so later queued messages aren't wedged.
+            self.recv_scratch.resize(want, 0);
+            match self.kcp.recv(&mut self.recv_scratch) {
+                Ok(0) => continue,
+                Err(_) => break,
+                Ok(n) => self.inbox.extend(&self.recv_scratch[..n]),
+            }
+        }
+
+        if got {
+            self.progress();
+            Poll::Ready(Ok(()))
+        } else {
+            if hit_budget {
+                // Exhausted RX_BUDGET on 0-byte datagrams without Pending; self-wake to keep readiness.
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        }
+    }
+}
+
+impl AsyncRead for KcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let fanout = self.fanout_waker(&self.write_park, cx);
+        let mut io_cx = Context::from_waker(fanout.as_ref().unwrap_or_else(|| cx.waker()));
+        let io_cx = &mut io_cx;
+        let mut passes = 0;
+        loop {
+            if passes == MAX_POLL_PASSES {
+                self.park(&self.read_park, cx);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            passes += 1;
+            if !self.inbox.is_empty() {
+                let n = self.inbox.len().min(buf.remaining());
+                let (a, b) = self.inbox.as_slices();
+                let an = a.len().min(n);
+                buf.put_slice(&a[..an]);
+                if an < n {
+                    let bn = (n - an).min(b.len());
+                    buf.put_slice(&b[..bn]);
+                }
+                self.inbox.drain(..n);
+                self.progress();
+                return Poll::Ready(Ok(()));
+            }
+            if self.dead {
+                self.progress();
+                return Poll::Ready(Ok(()));
+            }
+
+            match self.poll_inbound(io_cx)? {
+                Poll::Ready(()) | Poll::Pending => {}
+            }
+            self.pump(io_cx)?;
+
+            if !self.inbox.is_empty() {
+                continue;
+            }
+            match self.timer.as_mut().poll(io_cx) {
+                Poll::Ready(()) => continue,
+                Poll::Pending => {}
+            }
+            match self.poll_inbound(io_cx) {
+                Poll::Ready(Ok(())) => continue,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    self.park(&self.read_park, cx);
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for KcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.dead {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "kcp: stream closed",
+            )));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let fanout = self.fanout_waker(&self.read_park, cx);
+        let mut io_cx = Context::from_waker(fanout.as_ref().unwrap_or_else(|| cx.waker()));
+        let io_cx = &mut io_cx;
+        let mut passes = 0;
+        while self.kcp.wait_snd() >= self.kcp.snd_wnd() as usize {
+            if passes == MAX_POLL_PASSES {
+                self.park(&self.write_park, cx);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            passes += 1;
+            self.pump(io_cx)?;
+            let _ = self.poll_inbound(io_cx)?;
+            if self.kcp.wait_snd() < self.kcp.snd_wnd() as usize {
+                break;
+            }
+            match self.timer.as_mut().poll(io_cx) {
+                Poll::Ready(()) => continue,
+                Poll::Pending => {}
+            }
+            match self.poll_inbound(io_cx)? {
+                Poll::Ready(()) => continue,
+                Poll::Pending => {
+                    self.park(&self.write_park, cx);
+                    return Poll::Pending;
+                }
+            }
+        }
+        // KCP caps a single send at 255 fragments (u8 `frg`).
+        let cap = 255 * self.kcp.mss();
+        let n = self
+            .kcp
+            .send(&buf[..buf.len().min(cap)])
+            .map_err(io::Error::other)?;
+        // Stamp `current` before `flush` without running a full `update()`.
+        self.kcp.set_current(now_ms());
+        let _ = self.kcp.flush();
+        self.pump(io_cx)?;
+        self.progress();
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let fanout = self.fanout_waker(&self.read_park, cx);
+        let mut io_cx = Context::from_waker(fanout.as_ref().unwrap_or_else(|| cx.waker()));
+        let io_cx = &mut io_cx;
+        let mut passes = 0;
+        loop {
+            if passes == MAX_POLL_PASSES {
+                self.park(&self.write_park, cx);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            passes += 1;
+            self.kcp.set_current(now_ms());
+            let _ = self.kcp.flush();
+            self.pump(io_cx)?;
+            // `flush` waits for socket handoff, not remote ACKs.
+            if self.outbox.is_empty() {
+                self.progress();
+                return Poll::Ready(Ok(()));
+            }
+            match self.timer.as_mut().poll(io_cx) {
+                Poll::Ready(()) => continue,
+                Poll::Pending => {}
+            }
+            match self.poll_inbound(io_cx)? {
+                Poll::Ready(()) => continue,
+                Poll::Pending => {
+                    self.park(&self.write_park, cx);
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                self.dead = true;
+                self.progress();
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kcptun::KcpConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn pair(cfg: &KcpConfig) -> (KcpStream, KcpStream) {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        (
+            KcpStream::connect(Box::new(a), 0x11223344, cfg).unwrap(),
+            KcpStream::connect(Box::new(b), 0x11223344, cfg).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn loopback_echo_aes_fec() {
+        let cfg = KcpConfig {
+            key: "it's a secrect".into(),
+            crypt: "aes".into(),
+            data_shard: 3,
+            parity_shard: 2,
+            no_comp: true,
+            ..Default::default()
+        };
+        let (mut a, mut b) = pair(&cfg).await;
+
+        let msg = b"kcp loopback payload \x00\x01\xf0\xff over fec".repeat(40);
+        let want = msg.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        let echo = tokio::spawn(async move {
+            let mut buf = vec![0u8; want.len()];
+            b.read_exact(&mut buf).await.unwrap();
+            b.write_all(&buf).await.unwrap();
+            b.flush().await.unwrap();
+            let _ = done_tx.send(buf);
+            // Keep `b` polled so its clock retransmits the echo until `a` acks it.
+            let mut drain = [0u8; 512];
+            while b.read(&mut drain).await.is_ok() {}
+            b
+        });
+        a.write_all(&msg).await.unwrap();
+        a.flush().await.unwrap();
+        let echoed = done_rx.await.unwrap();
+        assert_eq!(echoed, msg);
+        let mut got = vec![0u8; msg.len()];
+        a.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, msg);
+        echo.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_default_crypt_none() {
+        let cfg = KcpConfig {
+            crypt: "none".into(),
+            data_shard: 0,
+            parity_shard: 0,
+            ..Default::default()
+        };
+        let (mut a, mut b) = pair(&cfg).await;
+        a.write_all(b"ping").await.unwrap();
+        a.flush().await.unwrap();
+        let mut buf = [0u8; 4];
+        b.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+    }
+
+    #[tokio::test]
+    async fn loopback_large_stream() {
+        let cfg = KcpConfig {
+            crypt: "salsa20".into(),
+            data_shard: 6,
+            parity_shard: 3,
+            ..Default::default()
+        };
+        let (mut a, mut b) = pair(&cfg).await;
+        let msg: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let want = msg.clone();
+        let echo = tokio::spawn(async move {
+            let mut got = Vec::with_capacity(want.len());
+            let mut chunk = [0u8; 8192];
+            while got.len() < want.len() {
+                let n = b.read(&mut chunk).await.unwrap();
+                got.extend_from_slice(&chunk[..n]);
+            }
+            b.write_all(&got).await.unwrap();
+            b.flush().await.unwrap();
+            while b.read(&mut chunk).await.is_ok() {}
+            b
+        });
+        a.write_all(&msg).await.unwrap();
+        a.flush().await.unwrap();
+        let mut back = vec![0u8; msg.len()];
+        a.read_exact(&mut back).await.unwrap();
+        assert_eq!(back, msg);
+        echo.abort();
+    }
+
+    struct DropFirst {
+        inner: UdpSocket,
+        left: usize,
+    }
+    impl SocketIo for DropFirst {
+        fn poll_send(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            if self.left > 0 {
+                self.left -= 1;
+                return Poll::Ready(Ok(buf.len()));
+            }
+            UdpSocket::poll_send(&self.inner, cx, buf)
+        }
+        fn poll_recv(
+            &mut self,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            UdpSocket::poll_recv(&self.inner, cx, buf)
+        }
+        fn apply_socket_options(&self, s: usize, d: u8) {
+            self.inner.apply_socket_options(s, d);
+        }
+    }
+
+    struct Blackhole;
+    impl SocketIo for Blackhole {
+        fn poll_send(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_recv(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    async fn udp() -> UdpSocket {
+        UdpSocket::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn recovers_dropped_datagrams() {
+        let cfg = KcpConfig {
+            crypt: "aes".into(),
+            interval: 10,
+            ..Default::default()
+        };
+        let sock_a = udp().await;
+        let b_sock = udp().await;
+        sock_a.connect(b_sock.local_addr().unwrap()).await.unwrap();
+        b_sock.connect(sock_a.local_addr().unwrap()).await.unwrap();
+        let mut a = KcpStream::connect(
+            Box::new(DropFirst {
+                inner: sock_a,
+                left: 3,
+            }),
+            0x11223344,
+            &cfg,
+        )
+        .unwrap();
+        let mut b = KcpStream::connect(Box::new(b_sock), 0x11223344, &cfg).unwrap();
+
+        let msg = b"payload that must survive retransmission".repeat(10);
+        let want = msg.clone();
+        let echo = tokio::spawn(async move {
+            let mut got = vec![0u8; want.len()];
+            b.read_exact(&mut got).await.unwrap();
+            b.write_all(&got).await.unwrap();
+            b.flush().await.unwrap();
+            let mut drain = [0u8; 512];
+            while b.read(&mut drain).await.is_ok() {}
+        });
+        a.write_all(&msg).await.unwrap();
+        a.flush().await.unwrap();
+        let mut back = vec![0u8; msg.len()];
+        tokio::time::timeout(Duration::from_secs(15), a.read_exact(&mut back))
+            .await
+            .expect("retransmit must recover the drop")
+            .unwrap();
+        assert_eq!(back, msg);
+        echo.abort();
+    }
+
+    #[tokio::test]
+    async fn dead_link_times_out() {
+        let cfg = KcpConfig {
+            crypt: "aes".into(),
+            nodelay: 1,
+            interval: 10,
+            resend: 2,
+            nc: 1,
+            ..Default::default()
+        };
+        let mut a = KcpStream::connect(Box::new(Blackhole), 0x11223344, &cfg).unwrap();
+        a.kcp.set_maximum_resend_times(3);
+        a.write_all(b"are you there").await.unwrap();
+        a.flush().await.unwrap();
+        let mut buf = [0u8; 4];
+        let err = tokio::time::timeout(Duration::from_secs(15), a.read(&mut buf))
+            .await
+            .expect("dead link must surface, not hang")
+            .expect_err("dead link must error");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    }
+
+    #[tokio::test]
+    async fn foreign_conv_is_dropped() {
+        let cfg = KcpConfig {
+            crypt: "aes".into(),
+            ..Default::default()
+        };
+        let a_sock = udp().await;
+        let b_sock = udp().await;
+        a_sock.connect(b_sock.local_addr().unwrap()).await.unwrap();
+        b_sock.connect(a_sock.local_addr().unwrap()).await.unwrap();
+        let mut a = KcpStream::connect(Box::new(a_sock), 0x11111111, &cfg).unwrap();
+        let mut b = KcpStream::connect(Box::new(b_sock), 0x22222222, &cfg).unwrap();
+
+        a.write_all(b"wrong conv").await.unwrap();
+        a.flush().await.unwrap();
+        let mut buf = [0u8; 16];
+        let timed_out = tokio::time::timeout(Duration::from_millis(500), b.read(&mut buf))
+            .await
+            .is_err();
+        assert!(timed_out, "foreign-conv datagrams must never deliver");
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_mtu_below_overhead() {
+        let cfg = KcpConfig {
+            crypt: "aes".into(),
+            mtu: 8,
+            ..Default::default()
+        };
+        match KcpStream::connect(Box::new(udp().await), 1, &cfg) {
+            Err(e) => assert!(e.to_string().contains("overhead"), "{e}"),
+            Ok(_) => panic!("mtu below overhead must fail"),
+        }
+    }
+
+    #[tokio::test]
+    async fn socket_options_receive_dscp_and_sockbuf() {
+        struct Spy {
+            inner: UdpSocket,
+            seen: std::sync::Arc<Mutex<Option<(usize, u8)>>>,
+        }
+        impl SocketIo for Spy {
+            fn poll_send(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+                UdpSocket::poll_send(&self.inner, cx, buf)
+            }
+            fn poll_recv(
+                &mut self,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                UdpSocket::poll_recv(&self.inner, cx, buf)
+            }
+            fn apply_socket_options(&self, s: usize, d: u8) {
+                *self.seen.lock().unwrap() = Some((s, d));
+            }
+        }
+        let seen = std::sync::Arc::new(Mutex::new(None));
+        let cfg = KcpConfig {
+            crypt: "aes".into(),
+            sock_buf: 1 << 20,
+            dscp: 46,
+            ..Default::default()
+        };
+        let _s = KcpStream::connect(
+            Box::new(Spy {
+                inner: udp().await,
+                seen: std::sync::Arc::clone(&seen),
+            }),
+            1,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), Some((1 << 20, 46)));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_throttles_outbound() {
+        let cfg = KcpConfig {
+            crypt: "aes".into(),
+            rate_limit: 4_000,
+            ..Default::default()
+        };
+        let a_sock = udp().await;
+        let b_sock = udp().await;
+        a_sock.connect(b_sock.local_addr().unwrap()).await.unwrap();
+        b_sock.connect(a_sock.local_addr().unwrap()).await.unwrap();
+        let mut a = KcpStream::connect(Box::new(a_sock), 7, &cfg).unwrap();
+        let mut b = KcpStream::connect(Box::new(b_sock), 7, &cfg).unwrap();
+
+        let msg = vec![0xabu8; 12_000];
+        let want = msg.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        let drain = tokio::spawn(async move {
+            let mut got = vec![0u8; want.len()];
+            b.read_exact(&mut got).await.unwrap();
+            let _ = done_tx.send(got);
+            let mut sink = [0u8; 512];
+            while b.read(&mut sink).await.is_ok() {}
+        });
+        let start = Instant::now();
+        a.write_all(&msg).await.unwrap();
+        a.flush().await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "12KB at 4KB/s flushed in {elapsed:?} — the bucket did not throttle"
+        );
+        let got = tokio::time::timeout(Duration::from_secs(15), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, msg);
+        drain.abort();
+    }
+
+    #[tokio::test]
+    async fn resendts_due_flushes_before_interval_boundary() {
+        let cfg = KcpConfig {
+            crypt: "none".into(),
+            no_comp: true,
+            data_shard: 0,
+            parity_shard: 0,
+            interval: 5000,
+            nodelay: 1,
+            resend: 0,
+            nc: 1,
+            ..Default::default()
+        };
+        let sock_a = udp().await;
+        let b_sock = udp().await;
+        sock_a.connect(b_sock.local_addr().unwrap()).await.unwrap();
+        b_sock.connect(sock_a.local_addr().unwrap()).await.unwrap();
+        let mut a = KcpStream::connect(
+            Box::new(DropFirst {
+                inner: sock_a,
+                left: 1,
+            }),
+            0x11223344,
+            &cfg,
+        )
+        .unwrap();
+        let mut b = KcpStream::connect(Box::new(b_sock), 0x11223344, &cfg).unwrap();
+
+        let echo = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                match b.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if b.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                        let _ = b.flush().await;
+                    }
+                }
+            }
+        });
+
+        let msg = b"lost once, resent fast".as_slice();
+        a.write_all(msg).await.unwrap();
+        a.flush().await.unwrap();
+        let mut back = vec![0u8; msg.len()];
+        tokio::time::timeout(Duration::from_secs(2), a.read_exact(&mut back))
+            .await
+            .expect("retransmit must fire at resendts, not the 5s boundary")
+            .unwrap();
+        assert_eq!(back, msg);
+        echo.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_wakes_a_parked_reader() {
+        let cfg = KcpConfig {
+            crypt: "none".into(),
+            no_comp: true,
+            data_shard: 0,
+            parity_shard: 0,
+            interval: 5000,
+            ..Default::default()
+        };
+        let (a, _b) = pair(&cfg).await;
+        let (mut rd, mut wr) = tokio::io::split(a);
+        let reader = tokio::spawn(async move { rd.read(&mut [0u8; 8]).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        wr.shutdown().await.unwrap();
+
+        let n = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("reader must see EOF when shutdown lands `dead`")
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn connect_clamps_mtu_to_socket_hint_and_rcvwnd_to_u16_max() {
+        struct HintedSocket {
+            mtu: usize,
+            enobufs_once: bool,
+        }
+        impl SocketIo for HintedSocket {
+            fn poll_send(&mut self, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+                if self.enobufs_once {
+                    self.enobufs_once = false;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "transient enobufs",
+                    )));
+                }
+                assert!(
+                    buf.len() <= self.mtu,
+                    "datagram {} > hint {}",
+                    buf.len(),
+                    self.mtu
+                );
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_recv(
+                &mut self,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+            fn mtu_hint(&self) -> Option<usize> {
+                Some(self.mtu)
+            }
+        }
+
+        let cfg = KcpConfig {
+            crypt: "null".into(),
+            no_comp: true,
+            data_shard: 0,
+            parity_shard: 0,
+            mtu: 1450,
+            rcv_wnd: 65536,
+            ..Default::default()
+        };
+        let mut s = KcpStream::connect(
+            Box::new(HintedSocket {
+                mtu: 1200,
+                enobufs_once: true,
+            }),
+            1,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(s.kcp.rcv_wnd(), u16::MAX as u32);
+        assert_eq!(s.kcp.mss(), 1200 - 24);
+        s.write_all(b"survives transient enobufs").await.unwrap();
+        assert!(!s.dead);
+    }
+}

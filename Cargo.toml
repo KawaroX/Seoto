@@ -1,0 +1,96 @@
+[package]
+name = "seoto"
+version = "0.1.6"
+edition = "2024"
+publish = false
+
+[features]
+# Local allocation attribution only. Never enable for performance measurements.
+heap-audit = []
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version="0.8", default-features=false, features=["http1","tokio","json","query","ws"] }
+base64 = "0.22"
+bytes = "1"
+shadowsocks = { version = "1.24", default-features = false, features = ["aead-cipher", "security-replay-attack-detect"] }
+futures = "0.3"
+hickory-proto = "0.26"
+hyper = {version="1",features=["server","client","http1"]}
+hyper-util = {version="0.1",features=["tokio"]}
+http = "1"
+indexmap = {version="2",features=["serde"]}
+ipnet = {version="2",features=["serde"]}
+libc = "0.2"
+maxminddb = {version="0.31",features=["mmap"]}
+memmap2 = "0.9"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio","rustls-aws-lc-rs"] }
+regex = "1"
+reqwest = {version="0.13",default-features=false,features=["rustls","stream"]}
+fancy-regex = "0.20"
+zstd = "0.14"
+time = {version="0.3",features=["formatting"]}
+sha2 = "0.10"
+serde = {version="1", features=["derive"]}
+serde-saphyr = {version="=2.0.0",default-features=false,features=["deserialize"]}
+serde_json = "1"
+smol_str = "0.3"
+subtle = "2"
+tokio = {version="1",features=["full"]}
+tokio-rustls = {version="0.26",default-features=false,features=["aws_lc_rs","tls12"]}
+tokio-util = "0.7"
+meow-common = {path="vendor/crates/meow-common"}
+meow-trie = {path="vendor/crates/meow-trie"}
+meow-dns = {path="vendor/crates/meow-dns", features=["quic-dns"]}
+meow-proxy = {path="vendor/crates/meow-proxy",default-features=false, features=["public-suffix","vless-vision","vless-encryption","xhttp-h3","hysteria2","tuic","anytls","mux","trojan","vmess","ss","ss-obfs","ss-v2ray-plugin"]}
+meow-transport = {path="vendor/crates/meow-transport",default-features=false,features=["tls","ws","xhttp","reality","h2","grpc","httpupgrade"]}
+
+[target.'cfg(target_os="macos")'.dependencies]
+lwip = {package="meow-lwip", path="vendor/crates/meow-lwip",features=["libc-malloc"]}
+route_manager = "=0.2.16"
+tun-rs = {version="2.8",features=["async_tokio"]}
+
+[patch.crates-io]
+shadowsocks = { path = "vendor/shadowsocks" }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 8
+panic = "abort"
+
+# Separate build for measuring instruction footprint. Keep packet processing,
+# QUIC and encryption at their normal optimization level.
+[profile.compact]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
+[profile.compact.package.quiche]
+opt-level = 3
+
+[profile.compact.package.quinn-proto]
+opt-level = 3
+
+[profile.compact.package.quinn]
+opt-level = 3
+
+[profile.compact.package.tokio]
+opt-level = 3
+
+[profile.compact.package.meow-lwip]
+opt-level = 3
+
+[profile.compact.package.meow-transport]
+opt-level = 3
+
+[profile.compact.package.meow-proxy]
+opt-level = 3
+
+[profile.compact.package.meow-common]
+opt-level = 3
+
+[profile.compact.package.boring-sys]
+opt-level = 3

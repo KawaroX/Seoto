@@ -1,0 +1,24 @@
+mixed-port: 17890
+allow-lan: false
+mode: rule
+ipv6: false
+dns:
+  enable: true
+  listen: 127.0.0.1:11053
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter: ["+.lan", "+.local", "localhost"]
+  default-nameserver: [1.1.1.1]
+  nameserver: [system]
+  nameserver-policy:
+    "+.local": system
+  proxy-server-nameserver: ["https://1.1.1.1/dns-query"]
+  direct-nameserver: [system]
+proxy-groups:
+  - name: Default
+    type: select
+    proxies: [DIRECT, REJECT]
+rules:
+  - DOMAIN-SUFFIX,blocked.test,REJECT
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - MATCH,Default
