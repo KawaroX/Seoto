@@ -129,6 +129,9 @@ fn stack_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Strin
 pub struct Config {
     #[serde(skip)]
     pub omitted: [bool; 3],
+    /// Set only when the parent explicitly handed us this device on the CLI.
+    #[serde(skip)]
+    inherited_fd: Option<i32>,
     pub enable: bool,
     /// Filled only by the validated enclosing profile, never by a request.
     #[serde(skip)]
@@ -160,6 +163,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             omitted: [false; 3],
+            inherited_fd: None,
             enable: false,
             fake_pool: None,
             device: String::new(),
@@ -200,6 +204,26 @@ pub(crate) fn from_profile<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Con
 }
 
 impl Config {
+    /// A profile or a controller request alone cannot nominate an open file
+    /// descriptor, nor can a reload switch a leased device to automatic routing.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn inherit(&mut self, fd: i32) -> Result<()> {
+        ensure!(
+            fd >= 3
+                && self.enable
+                && !self.auto_route
+                && self
+                    .extra
+                    .get("file-descriptor")
+                    .and_then(serde_json::Value::as_i64)
+                    == Some(i64::from(fd)),
+            "--tun-fd requires a matching enabled tun.file-descriptor and auto-route: false"
+        );
+        self.extra.remove("file-descriptor");
+        self.inherited_fd = Some(fd);
+        Ok(())
+    }
+
     /// Apply the file's IPv6 setting before any controller overrides. An
     /// explicit later PATCH may still prepare a disabled device's addresses.
     pub(crate) fn file_addresses(&mut self, ipv6: bool) {
@@ -309,7 +333,7 @@ impl Config {
             name => name,
         }
         .into();
-        view["file-descriptor"] = 0.into();
+        view["file-descriptor"] = self.inherited_fd.unwrap_or(0).into();
         if self.inet4_address.is_none() {
             view["inet4-address"] = Self::local_network();
         }
@@ -372,6 +396,39 @@ fn device_name(name: &str) -> bool {
         id.parse::<u32>()
             .is_ok_and(|n| n < u32::MAX && n.to_string() == id)
     })
+}
+
+/// Verify the parent's socket before any use as a device. Keep the original
+/// open for the lifetime of the process, including rollback after a reload.
+#[cfg(target_os = "macos")]
+pub(crate) fn check_inherited(fd: i32) -> Result<()> {
+    const SYSPROTO_CONTROL: i32 = 2;
+    const UTUN_OPT_IFNAME: i32 = 2;
+    let mut name = [0u8; libc::IFNAMSIZ];
+    let mut len = name.len() as libc::socklen_t;
+    // SAFETY: the kernel checks the fd and writes at most len bytes to name.
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            SYSPROTO_CONTROL,
+            UTUN_OPT_IFNAME,
+            name.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    ensure!(
+        result == 0
+            && std::ffi::CStr::from_bytes_until_nul(&name)
+                .ok()
+                .and_then(|s| s.to_str().ok())
+                .is_some_and(device_name),
+        "expected an inherited macOS utun socket"
+    );
+    // SAFETY: set the descriptor flag only on the checked inherited socket.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 pub fn validate(config: &Config) -> Result<()> {
@@ -521,7 +578,7 @@ async fn serve(
     let mut binding = prepare(&config)?;
     let local = config.endpoint()?;
     let peer = Ipv4Addr::from(u32::from(local) + 1);
-    if !config.auto_route {
+    if !config.auto_route && config.inherited_fd.is_none() {
         routes::ensure_manual_device_available(ipnet::Ipv4Net::new(local, UTUN_PREFIX)?.trunc())?;
     }
     let hijack = config
@@ -543,11 +600,22 @@ async fn serve(
     }
     #[cfg(target_os = "macos")]
     let device = {
-        builder = builder.associate_route(false).packet_information(false);
-        if !config.device.is_empty() {
-            builder = builder.name(&config.device);
-        }
-        let device = builder.build_sync().context("cannot create macOS utun")?;
+        let device = if let Some(fd) = config.inherited_fd {
+            // SAFETY: check_inherited validated this process-lifetime socket
+            // before startup. Each generation owns only its own duplicate.
+            let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+            if copy < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // SAFETY: copy is an open, exclusively owned utun descriptor.
+            unsafe { tun_rs::SyncDevice::from_fd(copy)? }
+        } else {
+            builder = builder.associate_route(false).packet_information(false);
+            if !config.device.is_empty() {
+                builder = builder.name(&config.device);
+            }
+            builder.build_sync().context("cannot create macOS utun")?
+        };
         device.set_nonblocking(true)?;
         device
     };

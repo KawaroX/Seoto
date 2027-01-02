@@ -185,6 +185,16 @@ fn configure(p: &mut Profile, opts: &Options) -> Result<()> {
         p.tun.enable &= opts.tun;
         p.allow_lan &= opts.lan;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(fd) = opts.tun_fd {
+        p.tun.inherit(fd)?;
+        ensure!(
+            p.interface_name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty()),
+            "an inherited utun requires an outbound interface-name"
+        );
+    }
     if opts.compat && p.tun.enable && matches!(p.tun.stack.as_str(), "mips" | "system" | "gvisor") {
         control::log("warning", || {
             "Seoto uses lwIP for this TUN stack request".into()
@@ -1397,6 +1407,41 @@ pub async fn run(opts: Options, secondary: Option<tokio::runtime::Handle>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn leased_utun_requires_matching_launch_authority_on_every_load() {
+        let config = "interface-name: en0\ndns: {enable: true}\ntun: {enable: true, file-descriptor: 100, auto-route: false}";
+        let mut opts = Options {
+            compat: true,
+            offline: true,
+            ..Default::default()
+        };
+        let load = |opts: &Options, delta| {
+            let mut p = parse_for(config, true)?;
+            apply(&mut p, &delta)?;
+            configure(&mut p, opts)?;
+            Ok::<_, anyhow::Error>(p)
+        };
+        assert!(load(&opts, json!({})).is_err());
+        opts.tun_fd = Some(100);
+        let p = load(&opts, json!({})).unwrap();
+        let view = settings(&p);
+        assert_eq!(view["tun"]["file-descriptor"], 100);
+        let same = load(&opts, json!({"tun": view["tun"]})).unwrap();
+        assert!(same.tun.same_device(&p.tun));
+        for patch in [
+            json!({"tun":{"file-descriptor":101}}),
+            json!({"tun":{"auto-route":true}}),
+            json!({"tun":{"enable":false}}),
+            json!({"interface-name":""}),
+        ] {
+            assert!(load(&opts, patch).is_err());
+        }
+        use std::os::fd::AsRawFd;
+        let (s, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(tun::check_inherited(s.as_raw_fd()).is_err());
+    }
 
     #[test]
     fn controller_pipe_stays_local() {

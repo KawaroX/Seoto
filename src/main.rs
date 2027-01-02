@@ -92,6 +92,8 @@ struct Options {
     no_probes: bool,
     lan: bool,
     tun: bool,
+    #[cfg(target_os = "macos")]
+    tun_fd: Option<i32>,
     unix: Option<PathBuf>,
     pipe: Option<PathBuf>,
     tcp: Option<String>,
@@ -140,6 +142,16 @@ fn args() -> Result<Option<Options>> {
             "--dns-port" => opt.dns_port = Some(val()?.parse()?),
             "--allow-lan" => opt.lan = true,
             "--tun" => opt.tun = true,
+            #[cfg(target_os = "macos")]
+            "--tun-fd" => {
+                let fd = val()?.parse()?;
+                ensure!(
+                    fd >= 3 && opt.tun_fd.is_none(),
+                    "invalid inherited utun descriptor"
+                );
+                opt.tun_fd = Some(fd);
+                opt.tun = true;
+            }
             "--workers" => opt.workers = Some(val()?.parse()?),
             "-ext-ctl-unix" | "--ext-ctl-unix" | "--external-controller-unix" => {
                 opt.unix = Some(val()?.into())
@@ -164,6 +176,10 @@ runs isolated on 127.0.0.1:17890 by default. Isolation turns off LAN, TUN and
 profile controllers. --dns-port adds a loopback DNS listener. --no-probes
 disables scheduled checks for isolated test runs. --mihomo-compat honors the
 profile LAN and TUN settings and enables Verge controller conventions."
+                );
+                #[cfg(target_os = "macos")]
+                println!(
+                    "--tun-fd FD accepts a matching tun.file-descriptor for a client-managed utun with auto-route disabled."
                 );
                 return Ok(None);
             }
@@ -211,8 +227,14 @@ fn main() -> Result<()> {
     let workers = opts.workers.unwrap_or(2);
     ensure!((1..=64).contains(&workers), "workers must be 1..64");
     #[cfg(target_os = "macos")]
-    if !opts.offline && workers <= 2 {
-        limit_malloc_magazines();
+    if !opts.offline {
+        if workers <= 2 {
+            limit_malloc_magazines();
+        }
+        // After the allocator re-exec, before creating any workers or sockets.
+        if let Some(fd) = opts.tun_fd {
+            tun::check_inherited(fd)?;
+        }
     }
     // Keep the TUN device, lwIP and the flows they spawn on one reactor.
     // The other reactor owns listeners, DNS and the control plane. A task
