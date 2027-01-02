@@ -84,6 +84,8 @@ def archive(out, version, target, exe, notices):
              "seoto.sha256": f"{sha(data)}  {binary}\n".encode()}
     if target.startswith("darwin"):
         files["verge_install.py"] = (ROOT / "scripts/verge_install.py").read_bytes()
+    else:
+        files["verge_desktop.py"] = (ROOT / "scripts/verge_desktop.py").read_bytes()
     if windows:
         from wintun import DRIVER
         driver = exe.with_name("wintun.dll").read_bytes()

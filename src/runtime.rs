@@ -1273,6 +1273,7 @@ pub async fn run(opts: Options, secondary: Option<tokio::runtime::Handle>) -> Re
     let mut p = parse_for(&text, opts.compat)?;
     let (nodes, groups) = (p.proxies.len(), p.proxy_groups.len());
     configure(&mut p, &opts)?;
+    let controller = controllers(&opts, &p)?;
     if !opts.offline {
         meow_common::set_global_interface_name(p.interface_name.as_deref());
     }
@@ -1293,7 +1294,6 @@ pub async fn run(opts: Options, secondary: Option<tokio::runtime::Handle>) -> Re
     if opts.offline {
         return Ok(());
     }
-    let controller = controllers(&opts, &p)?;
     if p.profile.store_selected
         && opts.isolated.is_none()
         && let Some(saved) = read(&root.join(".seoto-selected.json"))
@@ -1397,6 +1397,22 @@ pub async fn run(opts: Options, secondary: Option<tokio::runtime::Handle>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_pipe_stays_local() {
+        assert!(valid_pipe(Path::new(
+            r"\\.\pipe\verge-mihomo-sidecar-release-012345"
+        )));
+        for bad in [
+            r"\\remote\pipe\service",
+            r"\\.\pipe\",
+            r"\\.\pipe\a\b",
+            r"\\.\pipe\b/../x",
+            "localhost",
+        ] {
+            assert!(!valid_pipe(Path::new(bad)));
+        }
+    }
 
     #[test]
     fn compatibility_defaults_preserve_explicit_values() {

@@ -160,7 +160,7 @@ mod local {
         // A Verge service can chown the socket as soon as it sees the path.
         // Publish a fully permissioned socket atomically, never clobbering a
         // running controller or an unrelated file, even on startup races.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use std::sync::atomic::AtomicUsize;
             static SERIAL: AtomicUsize = AtomicUsize::new(0);
@@ -185,7 +185,21 @@ mod local {
                     result => result?,
                 };
                 // SAFETY: both strings are valid for this non-retaining syscall.
-                if unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) } != 0 {
+                #[cfg(target_os = "macos")]
+                let result =
+                    unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
+                #[cfg(target_os = "linux")]
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        libc::AT_FDCWD,
+                        src.as_ptr(),
+                        libc::AT_FDCWD,
+                        dst.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if result != 0 {
                     return Err(std::io::Error::last_os_error().into());
                 }
                 guard.0.path = path;
@@ -197,7 +211,7 @@ mod local {
             }
             anyhow::bail!("cannot reserve a private controller socket")
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         bind_private(path)
     }
     async fn owner(State(socket): State<Arc<Socket>>, req: Request, next: Next) -> Response {

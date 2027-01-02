@@ -44,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           rustc -Vv
-          if [[ "$GITHUB_REF_NAME" = development/* ]]; then
+          if [[ "$GITHUB_REF_NAME" = development/* && "${{ inputs.target }}" != all ]]; then
             cargo build --locked
             core=target/debug/seoto
           else
@@ -66,6 +66,9 @@ jobs:
       - name: Test the exact artifact without a subscription
         shell: bash
         run: python3 scripts/smoke.py --seoto "$SEOTO_CORE"
+      - name: Test transactional Alpha updates and recovery
+        shell: bash
+        run: python3 -B scripts/test_verge_desktop.py
       - name: Verify Wintun redistributable
         if: runner.os == 'Windows'
         shell: bash
@@ -97,7 +100,7 @@ jobs:
             cp "$(dirname "$SEOTO_CORE")"/{wintun.dll,WINTUN-LICENSE.txt} target/verified/
           fi
       - uses: actions/upload-artifact@v4
-        if: "!startsWith(github.ref_name, 'development/')"
+        if: "!startsWith(github.ref_name, 'development/') || inputs.target == 'all'"
         with:
           name: seoto-${{ matrix.target }}
           path: target/verified/*

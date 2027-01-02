@@ -66,7 +66,26 @@ impl axum::serve::Listener for Pipes {
 }
 
 pub(super) async fn serve(path: PathBuf, router: Router) -> anyhow::Result<()> {
-    let security = OwnerSecurity::new()?;
+    let security = match std::env::var_os("LISTEN_NAMEDPIPE_SDDL") {
+        None => OwnerSecurity::new()?,
+        Some(value) => {
+            // The Verge service authenticates its owner and supplies exactly
+            // this descriptor. Verify the owner key in the pipe name too.
+            use sha2::{Digest, Sha256};
+            let sid = value
+                .to_str()
+                .and_then(|v| v.strip_prefix("D:P(A;;GA;;;"))
+                .and_then(|v| v.strip_suffix(")(A;;GA;;;SY)(A;;GA;;;BA)"))
+                .ok_or_else(|| anyhow::anyhow!("unsupported Verge pipe descriptor"))?;
+            let key = format!("{:x}", Sha256::digest(sid.as_bytes()));
+            let name = path.to_str().unwrap_or_default();
+            anyhow::ensure!(
+                name.starts_with(r"\\.\pipe\verge-mihomo-") && name.ends_with(&format!("-{key}")),
+                "Verge pipe owner mismatch"
+            );
+            OwnerSecurity::for_service_user(sid)?
+        }
+    };
     let waiting = create(&path, &security, true)?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let listener = Pipes {

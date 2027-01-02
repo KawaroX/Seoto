@@ -5,7 +5,7 @@ use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::Path;
 use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
 };
 
 // An elevated token can default to the Administrators group as owner. The
@@ -13,7 +13,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 fn process_user_sid() -> io::Result<String> {
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidA;
     use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenUser, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+        GetTokenInformation, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -74,6 +74,23 @@ impl OwnerSecurity {
     /// Grant full access to the object owner and block inherited permissions.
     pub fn new() -> io::Result<Self> {
         Self::from_sddl("D:P(A;;GA;;;OW)")
+    }
+
+    /// A service pipe has three principals. Only accept an explicit SID,
+    /// never arbitrary SDDL or a user-supplied well-known group alias.
+    pub fn for_service_user(sid: &str) -> io::Result<Self> {
+        if !sid.starts_with("S-1-")
+            || sid.len() > 184
+            || sid[4..]
+                .split('-')
+                .any(|v| v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Verge user SID",
+            ));
+        }
+        Self::from_sddl(&format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"))
     }
 
     fn from_sddl(descriptor: &str) -> io::Result<Self> {

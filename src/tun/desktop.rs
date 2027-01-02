@@ -22,7 +22,22 @@ pub(super) fn create(
         // Hold a non-shareable-for-write handle through WintunCreateAdapter.
         use sha2::{Digest, Sha256};
         use std::os::windows::fs::OpenOptionsExt;
-        let dll = std::env::current_exe()?.with_file_name("wintun.dll");
+        let core = std::env::current_exe()?;
+        // Verge service installation stages only the executable. A separate
+        // versioned driver under Program Files leaves its own DLL untouched.
+        let service_dll = std::env::var_os("ProgramFiles")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|dir| dir.join("Seoto").join("seoto-wintun-0.14.1.dll"));
+        let dll = [
+            Some(core.with_file_name("seoto-wintun-0.14.1.dll")),
+            service_dll,
+            Some(core.with_file_name("wintun.dll")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+        .context("no compatible Wintun 0.14.1 driver found")?;
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(1)

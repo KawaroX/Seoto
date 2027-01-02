@@ -1,4 +1,5 @@
 """Native CI only. Use test-net addresses and a fresh adapter on a disposable host."""
+import hashlib
 import http.client
 import json
 import os
@@ -55,6 +56,12 @@ def run(exe, root):
         server.bind(("127.0.0.1", 0))
         port = server.getsockname()[1]
     path = (r"\\.\pipe\verge-mihomo-" + secrets.token_hex(8)) if WIN else str(root / "verge.sock")
+    env = os.environ.copy()
+    if WIN:
+        sid = subprocess.check_output(["powershell", "-NoProfile", "-Command",
+            "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value"], text=True).strip()
+        path = r"\\.\pipe\verge-mihomo-production-" + hashlib.sha256(sid.encode()).hexdigest()
+        env["LISTEN_NAMEDPIPE_SDDL"] = f"D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"
     config = root / "config.yaml"
     config.write_text(f"""mode: rule
 ipv6: true
@@ -80,7 +87,7 @@ rules:
     args = [exe, "--verbose", "--mihomo-compat", "-d", str(root), "-f", str(config),
             "-ext-ctl-pipe" if WIN else "-ext-ctl-unix", path]
     subprocess.run(args + ["-t"], check=True)
-    child = subprocess.Popen(args, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WIN else 0)
+    child = subprocess.Popen(args, env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WIN else 0)
 
     def api(method, body=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
