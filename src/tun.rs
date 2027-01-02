@@ -132,6 +132,8 @@ pub struct Config {
     /// Set only when the parent explicitly handed us this device on the CLI.
     #[serde(skip)]
     inherited_fd: Option<i32>,
+    #[serde(skip)]
+    pub(crate) ebbline: bool,
     pub enable: bool,
     /// Filled only by the validated enclosing profile, never by a request.
     #[serde(skip)]
@@ -164,6 +166,7 @@ impl Default for Config {
         Self {
             omitted: [false; 3],
             inherited_fd: None,
+            ebbline: false,
             enable: false,
             fake_pool: None,
             device: String::new(),
@@ -480,8 +483,12 @@ pub fn validate(config: &Config) -> Result<()> {
 /// appear are subject to the same IP_BOUND_IF policy as subsequent dials.
 pub fn prepare(config: &Config) -> Result<Option<meow_common::OutboundIfaceGuard>> {
     validate(config)?;
-    if config.enable && config.auto_route {
-        let physical = routes::physical(ACTIVE_INDEX.load(Ordering::Acquire), config.fake_pool)?;
+    if config.enable && (config.auto_route || config.ebbline) {
+        let physical = if config.ebbline {
+            routes::leased_uplink()?
+        } else {
+            routes::physical(ACTIVE_INDEX.load(Ordering::Acquire), config.fake_pool)?
+        };
         let guard = meow_common::install_outbound_interface(&physical.name)
             .context("cannot bind proxy sockets to the physical interface")?;
         return Ok(Some(guard));
@@ -647,7 +654,7 @@ async fn serve(
 
     // Drop order matters. Remove owned routes before dropping the device and
     // the physical-interface binding, including on cancellation or setup error.
-    let owned = if let Some(guard) = &binding {
+    let owned = if let Some(guard) = binding.as_ref().filter(|_| config.auto_route) {
         Some(routes::install(
             index,
             &config.route_address,
@@ -664,7 +671,9 @@ async fn serve(
         None
     };
     #[cfg(target_os = "macos")]
-    let mut monitor = config.auto_route.then(network::Monitor::new).transpose()?;
+    let mut monitor = (config.auto_route || config.ebbline)
+        .then(network::Monitor::new)
+        .transpose()?;
     #[cfg(not(target_os = "macos"))]
     let monitor = config
         .auto_route
@@ -678,7 +687,11 @@ async fn serve(
         #[cfg(not(target_os = "macos"))]
         desktop::publish_dns(&device, peer)?;
     }
-    let mut link = owned.as_ref().map(|r| r.verify()).transpose()?;
+    let mut link = if config.ebbline {
+        Some(routes::leased_uplink()?)
+    } else {
+        owned.as_ref().map(|r| r.verify()).transpose()?
+    };
     if let (Some(guard), Some(current)) = (&binding, &link) {
         ensure!(
             guard.interface() == current.name,
@@ -748,7 +761,7 @@ async fn serve(
         // the debounce sleep on every packet could lose the only link event.
         #[cfg(target_os = "macos")]
         let changed = futures::stream::repeat_with(|| async {
-            if config.inherited_fd.is_some() {
+            if config.inherited_fd.is_some() && !config.ebbline {
                 runtime.leased_uplink.notified().await;
             } else {
                 network::changed_network().await;
@@ -791,11 +804,14 @@ async fn serve(
                 }
                 event = changed.next(), if config.auto_route || config.inherited_fd.is_some() => {
                     event.context("route listener closed")??;
-                    if let Some(routes) = &owned {
+                    if config.ebbline || owned.is_some() {
+                        let next = if let Some(routes) = &owned {
                         #[cfg(target_os="macos")]
                         if let Some(m) = &mut monitor { m.check_dns()?; }
                         if let Some(v6) = &owned6 { v6.verify()?; }
-                        let Some(next) = routes.changed_uplink()? else {
+                        routes.changed_uplink()?
+                        } else {routes::leased_uplink().ok()};
+                        let Some(next) = next else {
                             // During a link drop keep the previous binding and
                             // await the next notification, never dial unbound.
                             // Remember the gap even if the same gateway returns.

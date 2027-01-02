@@ -226,6 +226,25 @@ mod local {
         }
         next.run(req).await
     }
+    pub(super) fn clear_abandoned(path: &std::path::Path) -> Result<()> {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Ok(());
+        };
+        let socket = Socket {
+            path: path.to_owned(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        let uid = unsafe { libc::geteuid() };
+        if socket.authorized(Some(uid))
+            && std::os::unix::net::UnixStream::connect(path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+            && socket.authorized(Some(uid))
+        {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
     pub(super) async fn serve(path: PathBuf, router: Router) -> Result<()> {
         let (listener, guard) = bind(path)?;
         let app = router.layer(middleware::from_fn_with_state(
@@ -355,6 +374,10 @@ pub async fn serve(
     };
     let unix_server = async move {
         if let Some(path) = unix {
+            #[cfg(unix)]
+            if runtime.ebbline() {
+                local::clear_abandoned(&path)?;
+            }
             #[cfg(unix)]
             local::serve(
                 path,
@@ -910,6 +933,7 @@ async fn feed(
     State(app): State<App>,
     uri: http::Uri,
     Query(q): Query<FeedQuery>,
+    headers: http::HeaderMap,
     ws: Upgrade,
 ) -> Response {
     let feed = match uri.path() {
@@ -925,6 +949,32 @@ async fn feed(
     match ws {
         Ok(upgrade) => prepare(upgrade)
             .on_upgrade(move |socket| feed.watch(app, socket, Duration::from_millis(millis))),
+        // The unmodified desktop client reads one JSON value per HTTP chunk.
+        Err(_)
+            if matches!(feed, Feed::Traffic)
+                && app.runtime.ebbline()
+                && headers.get(header::HOST).is_some_and(|h| h == "core") =>
+        {
+            let period = Duration::from_millis(millis);
+            let first = next_feed(app.feed_epoch, tokio::time::Instant::now(), period);
+            let mut ticks = tokio::time::interval_at(first, period);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let body = futures::stream::unfold((ticks, true), move |(mut ticks, initial)| {
+                let app = app.clone();
+                async move {
+                    if !initial {
+                        ticks.tick().await;
+                    }
+                    let line = Feed::Traffic.snapshot(&app) + "\n";
+                    Some((Ok::<_, std::convert::Infallible>(line), (ticks, false)))
+                }
+            });
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                axum::body::Body::from_stream(body),
+            )
+                .into_response()
+        }
         // Only an explicit one-shot diagnostic request walks malloc zones.
         // Normal dashboard subscriptions never incur this cost.
         #[cfg(target_os = "macos")]

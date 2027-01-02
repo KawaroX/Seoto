@@ -280,6 +280,11 @@ impl System for Native {
     }
 }
 
+// Ebbline owns the split routes. Its service leaves the default route intact.
+pub(super) fn leased_uplink() -> Result<Uplink> {
+    Native.table()?.uplink().cloned()
+}
+
 pub(super) fn physical(predecessor: u32, pool: Option<Ipv4Net>) -> Result<Uplink> {
     let table = Native.table()?;
     // During staging only, a manual-route predecessor can still own the

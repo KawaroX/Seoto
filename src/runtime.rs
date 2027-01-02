@@ -212,6 +212,10 @@ fn leased_interface_patch<'a>(delta: &'a Value, opts: &Options) -> Result<Option
 }
 
 fn configure(p: &mut Profile, opts: &Options) -> Result<()> {
+    if opts.ebbline {
+        p.profile.store_selected.get_or_insert(true);
+        p.log_level = Some("debug".into());
+    }
     p.tun.normalize();
     #[cfg(not(target_os = "macos"))]
     ensure!(
@@ -245,6 +249,13 @@ fn configure(p: &mut Profile, opts: &Options) -> Result<()> {
     #[cfg(target_os = "macos")]
     if let Some(fd) = opts.tun_fd {
         p.tun.inherit(fd)?;
+    } else if opts.ebbline && p.tun.enable {
+        ensure!(opts.offline || opts.ebbline_device, "missing Ebbline utun");
+        p.tun.inherit(100)?;
+        p.tun.ebbline = true;
+        p.tun.device.clear();
+        p.tun.route_exclude_address.clear();
+        p.tun.extra.remove("inet6-route-exclude-address");
     }
     if opts.compat && p.tun.enable && matches!(p.tun.stack.as_str(), "mips" | "system" | "gvisor") {
         control::log("warning", || {
@@ -310,7 +321,7 @@ fn settings(p: &Profile) -> Value {
     "geo-auto-update":p.geo_update.geo_auto_update,"geo-update-interval":p.geo_update.geo_update_interval,
     "geox-url":p.geo_update.geox_url,
     "dns":{"enable":p.dns.enable,"listen":p.dns.listen,"enhanced-mode":p.dns.mode().ok().map(|m|m.to_string())},
-    "profile":{"store-selected":p.profile.store_selected,"store-fake-ip":p.profile.store_fake_ip}})
+    "profile":{"store-selected":p.profile.store_selected.unwrap_or_default(),"store-fake-ip":p.profile.store_fake_ip}})
 }
 fn relieve() {
     #[cfg(target_os = "macos")]
@@ -527,6 +538,9 @@ pub struct Runtime {
 impl Runtime {
     pub fn current(&self) -> Arc<Engine> {
         self.state.read().unwrap().engine.clone()
+    }
+    pub(crate) fn ebbline(&self) -> bool {
+        self.options.ebbline
     }
     pub fn configs(&self) -> Value {
         self.state.read().unwrap().settings.clone()
@@ -1351,7 +1365,7 @@ pub async fn run(opts: Options, secondary: Option<tokio::runtime::Handle>) -> Re
     if opts.offline {
         return Ok(());
     }
-    if p.profile.store_selected
+    if p.profile.store_selected.unwrap_or_default()
         && opts.isolated.is_none()
         && let Some(saved) = read(&root.join(".seoto-selected.json"))
             .ok()
@@ -1456,6 +1470,58 @@ pub async fn run(opts: Options, secondary: Option<tokio::runtime::Handle>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ebbline_requires_paired_paths_and_preserves_explicit_persistence() {
+        let mut opts = Options {
+            file: Some("/tmp/client/core/run.yaml".into()),
+            root: Some("/tmp/client/core".into()),
+            unix: Some("/tmp/client/core.sock".into()),
+            ..Default::default()
+        };
+        assert!(opts.is_ebbline());
+        opts.unix = Some("/tmp/other/core.sock".into());
+        assert!(!opts.is_ebbline());
+        opts.offline = true;
+        opts.file = Some("/tmp/client/core/check.yaml".into());
+        assert!(opts.is_ebbline());
+        opts.ebbline = true;
+        for (text, expected) in [
+            ("rules: []", true),
+            ("profile: {store-selected: false}", false),
+        ] {
+            let mut p = parse_for(text, true).unwrap();
+            configure(&mut p, &opts).unwrap();
+            assert_eq!(p.profile.store_selected, Some(expected));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ebbline_tun_requires_a_verified_inherited_device() {
+        let mut opts = Options {
+            ebbline: true,
+            tun: true,
+            compat: true,
+            ..Default::default()
+        };
+        let load = |opts: &Options, fd: i32| {
+            let mut p = parse_for(
+                &format!(
+                    "dns: {{enable: true}}\ntun: {{enable: true, file-descriptor: {fd}, auto-route: false}}"
+                ),
+                true,
+            )?;
+            configure(&mut p, opts)?;
+            Ok::<_, anyhow::Error>(p)
+        };
+        assert!(load(&opts, 100).is_err());
+        opts.offline = true;
+        assert!(load(&opts, 99).is_err());
+        let p = load(&opts, 100).unwrap();
+        assert!(p.tun.ebbline && !p.tun.auto_route);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

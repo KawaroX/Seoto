@@ -139,7 +139,7 @@ impl Profile {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Persistence {
-    pub store_selected: bool,
+    pub store_selected: Option<bool>,
     pub store_fake_ip: bool,
 }
 

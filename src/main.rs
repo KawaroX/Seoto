@@ -89,6 +89,9 @@ struct Options {
     dns_port: Option<u16>,
     verge: bool,
     compat: bool,
+    ebbline: bool,
+    #[cfg(target_os = "macos")]
+    ebbline_device: bool,
     no_probes: bool,
     lan: bool,
     tun: bool,
@@ -100,6 +103,28 @@ struct Options {
     secret: Option<String>,
     workers: Option<usize>,
 }
+impl Options {
+    // Ebbline renames imported binaries. Match its paired config and private
+    // controller arguments, never a field from an untrusted subscription.
+    fn is_ebbline(&self) -> bool {
+        let (Some(root), Some(file)) = (&self.root, &self.file) else {
+            return false;
+        };
+        if self.isolated.is_some() || !root.ends_with("core") || !root.is_absolute() {
+            return false;
+        }
+        if self.offline {
+            return file == &root.join("check.yaml");
+        }
+        file == &root.join("run.yaml")
+            && (self.unix.as_ref() == Some(&root.with_file_name("core.sock"))
+                || self
+                    .pipe
+                    .as_ref()
+                    .is_some_and(|p| p.to_string_lossy().starts_with(r"\\.\pipe\ebbline-")))
+    }
+}
+
 fn args() -> Result<Option<Options>> {
     let mut opt = Options::default();
     opt.compat = std::env::args_os()
@@ -163,6 +188,10 @@ fn args() -> Result<Option<Options>> {
             "-secret" | "--secret" => opt.secret = Some(val()?),
             "--verbose" => VERBOSE.store(true, Ordering::Relaxed),
             "-v" | "--version" => {
+                if key == "-v" {
+                    println!("Mihomo compatible Seoto-{}", env!("CARGO_PKG_VERSION"));
+                    return Ok(None);
+                }
                 println!("seoto {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
@@ -202,6 +231,8 @@ profile LAN and TUN settings and enables Verge controller conventions."
         opt.file = Some(data.join("io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"));
         opt.isolated.get_or_insert(17890);
     }
+    opt.ebbline = opt.is_ebbline();
+    opt.compat |= opt.ebbline;
     if opt.compat && opt.isolated.is_none() {
         opt.lan = true;
         opt.tun = true;
@@ -223,7 +254,25 @@ fn main() -> Result<()> {
         return installer::run(command);
     }
     drop(command);
-    let Some(opts) = args()? else { return Ok(()) };
+    #[allow(unused_mut)]
+    let Some(mut opts) = args()? else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    if opts.ebbline && !opts.offline {
+        // The GUI uses sigwait, so the child inherits a blocked SIGTERM.
+        unsafe {
+            let mut set = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::sigaddset(&mut set, sig);
+            }
+            ensure!(
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) == 0,
+                "cannot unblock shutdown signals"
+            );
+        }
+    }
     let workers = opts.workers.unwrap_or(2);
     ensure!((1..=64).contains(&workers), "workers must be 1..64");
     #[cfg(target_os = "macos")]
@@ -234,6 +283,8 @@ fn main() -> Result<()> {
         // After the allocator re-exec, before creating any workers or sockets.
         if let Some(fd) = opts.tun_fd {
             tun::check_inherited(fd)?;
+        } else if opts.ebbline {
+            opts.ebbline_device = tun::check_inherited(100).is_ok();
         }
     }
     // Keep the TUN device, lwIP and the flows they spawn on one reactor.
