@@ -405,7 +405,18 @@ async fn patch(State(app): State<App>, bytes: Bytes) -> Result<StatusCode, ApiEr
             "expected a configuration object",
         ));
     }
-    app.runtime.patch(patch).await.map_err(|_| {
+    app.runtime.patch(patch).await.map_err(|err| {
+        // Keep controller responses generic. On synthetic test profiles
+        // expose the local OS failure category only.
+        if crate::VERBOSE.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::diagnose(&err);
+            if let Some(os) = err
+                .downcast_ref::<std::io::Error>()
+                .and_then(|e| e.raw_os_error())
+            {
+                eprintln!("controller update failed with OS code {os}");
+            }
+        }
         error(
             StatusCode::BAD_REQUEST,
             "could not apply configuration patch",

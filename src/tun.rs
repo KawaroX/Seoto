@@ -52,6 +52,45 @@ use std::sync::atomic::{AtomicU32, Ordering};
 // only this live device in the preflight that stages automatic routing.
 static ACTIVE_INDEX: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(windows)]
+pub(crate) fn active_index() -> u32 {
+    ACTIVE_INDEX.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub(crate) async fn wait_for_removal(cfg: &Config, index: u32) {
+    // A cancelled receive can still own Wintun through an Arc on its I/O
+    // worker. Wait only for our previous index. Never open or remove a device
+    // that was created by a different owner while the driver was detaching.
+    if index == 0 {
+        return;
+    }
+    let name = if cfg.device.is_empty() {
+        "Seoto"
+    } else {
+        &cfg.device
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    let mut delay = 10;
+    loop {
+        let present = meow_common::outbound_iface::interface_index(name)
+            .ok()
+            .flatten();
+        let routed = route_manager::RouteManager::new()
+            .and_then(|mut m| m.list())
+            .is_ok_and(|routes| routes.iter().any(|r| r.if_index() == Some(index)));
+        if present != Some(index) && !routed {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eprintln!("Windows is still removing the previous TUN interface");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        delay = (delay * 2).min(250);
+    }
+}
+
 struct DeviceRegistration;
 
 impl Drop for DeviceRegistration {

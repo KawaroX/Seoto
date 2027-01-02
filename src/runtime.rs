@@ -438,9 +438,13 @@ impl Driver {
         }
     }
     async fn stop_tun(&mut self) {
-        if let Some((_, task)) = self.tun.take() {
+        if let Some((_config, task)) = self.tun.take() {
+            #[cfg(windows)]
+            let index = tun::active_index();
             task.abort();
             let _ = task.await;
+            #[cfg(windows)]
+            tun::wait_for_removal(&_config, index).await;
         }
     }
     async fn shutdown(&mut self) {

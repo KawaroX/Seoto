@@ -77,7 +77,7 @@ dns:
 rules:
   - MATCH,REJECT
 """, encoding="utf-8")
-    args = [exe, "--mihomo-compat", "-d", str(root), "-f", str(config),
+    args = [exe, "--verbose", "--mihomo-compat", "-d", str(root), "-f", str(config),
             "-ext-ctl-pipe" if WIN else "-ext-ctl-unix", path]
     subprocess.run(args + ["-t"], check=True)
     child = subprocess.Popen(args, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WIN else 0)
@@ -124,6 +124,11 @@ rules:
         api("PATCH", '{"tun":{"enable":true}}')
         time.sleep(2)
         require(dns(DEST[0], False) in replies, "TUN restart lost DNS mapping")
+        api("PATCH", '{"tun":{"enable":false}}')
+        if WIN:
+            result = subprocess.check_output(["powershell", "-NoProfile", "-Command",
+                "Get-NetRoute -DestinationPrefix 192.0.2.53/32,2001:db8:18::53/128 -ErrorAction SilentlyContinue | Select-Object InterfaceIndex,DestinationPrefix; exit 0"])
+            require(not result.strip(), "Windows TUN routes remain after shutdown")
         print("PASS device teardown and restart", flush=True)
     finally:
         if child.poll() is None:
