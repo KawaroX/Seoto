@@ -6,6 +6,7 @@ mod geo;
 #[cfg(all(target_os = "macos", feature = "heap-audit"))]
 mod heap_audit;
 mod inbound;
+mod installer;
 mod listeners;
 mod outbound;
 mod providers;
@@ -157,6 +158,7 @@ fn args() -> Result<Option<Options>> {
                 println!(
                     "seoto [-t] (-f PATH | --verge) [-d GEO_DIRECTORY] [--isolated MIXED_PORT]
            [--dns-port PORT] [--workers N] [--mihomo-compat] [--allow-lan] [--tun] [-ext-ctl-unix PATH | -ext-ctl-pipe NAME]
+seoto verge <install|restore|check> [--service] [--dir ABSOLUTE_PATH]
 -t validates the profile offline. --verge reads the local generated profile and
 runs isolated on 127.0.0.1:17890 by default. Isolation turns off LAN, TUN and
 profile controllers. --dns-port adds a loopback DNS listener. --no-probes
@@ -200,6 +202,11 @@ profile LAN and TUN settings and enables Verge controller conventions."
 }
 
 fn main() -> Result<()> {
+    let mut command = std::env::args_os().skip(1);
+    if command.next().as_deref() == Some(std::ffi::OsStr::new("verge")) {
+        return installer::run(command);
+    }
+    drop(command);
     let Some(opts) = args()? else { return Ok(()) };
     let workers = opts.workers.unwrap_or(2);
     ensure!((1..=64).contains(&workers), "workers must be 1..64");

@@ -33,7 +33,7 @@ def check(exe):
         if sys.platform == "darwin":
             import verge_install as mac
 
-            state = root / "state"
+            state = root / "Library/Application Support/Seoto/Verge"
             config = (
                 root
                 / "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"
@@ -48,9 +48,9 @@ def check(exe):
                         ALPHA=alpha,
                         HERE=source,
                         STATE=state,
-                        BACKUP=state / "original",
-                        CHECKSUM=state / "checksum",
-                        RECEIPT=state / "active",
+                        BACKUP=state / mac.BACKUP.name,
+                        CHECKSUM=state / mac.CHECKSUM.name,
+                        RECEIPT=state / mac.RECEIPT.name,
                     ),
                     patch.dict(os.environ, HOME=str(root)),
                     patch.object(sys, "argv", ["verge_install.py", command]),
@@ -62,6 +62,39 @@ def check(exe):
             def action(command):
                 desktop.stage(app, source, command)
 
+        def native(command, success=True):
+            # No interpreter or helper on PATH. The macOS profile and state are
+            # confined to the temporary home, never the developer's profile.
+            env = dict(os.environ, HOME=str(root), PATH=str(source))
+            result = subprocess.run(
+                [str(packaged), "verge", command, "--dir", str(app)],
+                cwd=root, env=env, timeout=120, capture_output=True, text=True,
+            )
+            require((result.returncode == 0) == success,
+                    f"native {command}: {result.returncode} {result.stderr[:450]}")
+            require(stable.read_bytes()==b"stable", "stable core changed")
+
+        native("check")
+        require(alpha.read_bytes()==b"previous", "native check wrote to Alpha")
+        native("restore", False)
+        manifest = source / "seoto.sha256"
+        valid = manifest.read_bytes()
+        manifest.write_bytes(b"invalid")
+        native("install", False)
+        manifest.write_bytes(valid)
+        require(alpha.read_bytes() == b"previous", "bad package overwrote Alpha")
+        native("install")
+        native("install")
+        require(hashlib.sha256(alpha.read_bytes()).hexdigest()==sha, "wrong native installation")
+        alpha.write_bytes(b"replaced by another application")
+        native("restore", False)
+        require(alpha.read_bytes()==b"replaced by another application", "overwrote third-party Alpha")
+        shutil.copy2(packaged, alpha)
+        native("restore")
+        require(alpha.read_bytes()==b"previous", "native restore lost the original")
+        require(not (app / "seoto-wintun-0.14.1.dll").exists(), "driver not restored")
+        print("PASS native check, integrity, repeated install, concurrent change and restore",flush=True)
+
         action("check")
         require(alpha.read_bytes() == b"previous", "check changed the original")
         action("install")
@@ -72,7 +105,11 @@ def check(exe):
             'ipv6: false\ntun: {enable: true, stack: system, auto-route: false, dns-hijack: []}\nrules: ["MATCH,DIRECT"]\n'
         )
         subprocess.run([str(alpha), "-t", "-d", str(root), "-f", str(profile)], check=True)
+        native("restore")
+        require(alpha.read_bytes() == b"previous", "native restore of Python install failed")
+        native("install")
         action("restore")
+        print("PASS native and Python backups work in both directions",flush=True)
         require(
             alpha.read_bytes() == b"previous" and stable.read_bytes() == b"stable", "rollback failed"
         )
