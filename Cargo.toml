@@ -8,6 +8,9 @@ publish = false
 # Local allocation attribution only. Never enable for performance measurements.
 heap-audit = []
 
+[dev-dependencies]
+meow-wireguard = {path="vendor/crates/meow-wireguard"}
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
