@@ -6,7 +6,7 @@
 
 Seoto 本身不带图形界面。使用 Verge 时，订阅管理、配置合并、脚本和界面仍由 Verge 负责。Seoto 读取生成的配置文件，在本进程内完成转发，不需要后台再运行一个 mihomo。
 
-**v0.2.1** 在 macOS、Windows 和 Linux 上提供内置安装与恢复命令。在 Clash Verge Rev 中将 Alpha 内核替换为 Seoto，或恢复原内核，各用一条命令。
+**v0.2.2** 支持原版 Ebbline。在「设置 → 内核 → 添加文件」中导入解压出的 Seoto 程序即可，无需改名或更换客户端。
 
 [下载最新版本](https://github.com/KawaroX/Seoto/releases/latest) · [内核对比](#内核对比) · [将 Clash Verge Rev 的 mihomo Alpha 内核替换为 Seoto](#clash-verge-rev) · [兼容范围](#兼容范围) · [从源码构建](#从源码构建)
 
@@ -99,8 +99,8 @@ Linux 构建使用 Ubuntu 24.04，面向 glibc 2.39 或更新版本。Windows �
 以搭载 Apple 芯片的 Mac 为例，解压并进入目录。
 
 ```fish
-tar -xzf seoto-v0.2.1-darwin-arm64.tar.gz
-cd seoto-v0.2.1-darwin-arm64
+tar -xzf seoto-v0.2.2-darwin-arm64.tar.gz
+cd seoto-v0.2.2-darwin-arm64
 ```
 
 ## 独立运行与配置校验

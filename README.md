@@ -6,7 +6,7 @@ Seoto is a lightweight proxy core written in Rust. It can replace mihomo for com
 
 When you use Clash Verge Rev, the app still manages subscriptions, merges profiles and runs your scripts. Seoto reads the resulting configuration and forwards traffic in a single process. You can keep the bundled stable version of mihomo available for rollback.
 
-**New in v0.2.1** — Install Seoto as the Alpha core in Clash Verge Rev or restore the previous core with a single command on macOS, Windows or Linux.
+**New in v0.2.2** — Import the extracted Seoto executable in Ebbline under Settings → Core → Add file. No client changes or renaming are required.
 
 [Downloads](https://github.com/KawaroX/Seoto/releases/latest) · [Replace the mihomo Alpha core in Clash Verge Rev with Seoto](#clash-verge-rev) · [Core comparison](#core-comparison) · [Compatibility](#compatibility) · [Build from source](#build-from-source)
 
@@ -99,8 +99,8 @@ Linux builds target glibc 2.39 or newer and use Ubuntu 24.04. The Windows archiv
 On a Mac with Apple silicon, extract the archive and enter its directory.
 
 ```fish
-tar -xzf seoto-v0.2.1-darwin-arm64.tar.gz
-cd seoto-v0.2.1-darwin-arm64
+tar -xzf seoto-v0.2.2-darwin-arm64.tar.gz
+cd seoto-v0.2.2-darwin-arm64
 ```
 
 ## Run standalone
