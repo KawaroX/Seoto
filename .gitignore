@@ -38,3 +38,16 @@ __pycache__/
 /providers/
 /subscription*.yaml
 /subscription*.yml
+
+# Additional integration tests kept on the development machine.
+/tests/integration/controller_check.py
+/tests/integration/dns_filters_check.py
+/tests/integration/dns_policy_check.py
+/tests/integration/geo_update_check.py
+/tests/integration/geodata_check.py
+/tests/integration/geosite_check.py
+/tests/integration/listener_check.py
+/tests/integration/mihomo_check.py
+/tests/integration/provider_check.py
+/tests/integration/rules_check.py
+/tests/integration/transport_check.py

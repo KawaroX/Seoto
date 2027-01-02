@@ -243,12 +243,12 @@ Windows 和 Linux 的备份位于内核目录下的 `.seoto-verge`。如自动�
 ### 从 mihomo 迁移时需要注意
 
 - Seoto 实现了部分 mihomo 命令行和 API 约定。以 `mihomo`、`verge-mihomo`、`verge-mihomo-alpha` 或对应的 `.exe` 文件名启动时自动使用兼容模式，也可以显式传入 `--mihomo-compat` 或 `--compatibility`。非隔离运行时，该模式采用配置里的 LAN 和 TUN 设置。
-- VLESS XHTTP 支持 HTTP/1.1、HTTP/2、HTTP/3。`stream-up` 和 `packet-up` 可在 `xhttp-opts.download-settings` 中单独配置下行服务器、路径、TLS、ALPN 和连接复用。`stream-one` 共用一条流，不能指定独立下行。详见[下行配置解析](src/outbound/vless/download.rs)和[传输互通测试](tests/integration/transport_check.py)。
+- VLESS XHTTP 支持 HTTP/1.1、HTTP/2、HTTP/3。`stream-up` 和 `packet-up` 可在 [`xhttp-opts.download-settings`](src/outbound/vless/download.rs) 中单独配置下行服务器、路径、TLS、ALPN 和连接复用。`stream-one` 共用一条流，不能指定独立下行。
 - [WireGuard](src/outbound/wireguard.rs) 支持单对端、IPv4 / IPv6、TCP / UDP、`reserved` 和远端 DNS。多对端 `peers` 和 AmneziaWG 尚未接入。[SSH](src/outbound/ssh.rs) 支持 TCP 转发、密码或内联私钥认证。使用 `host-key` 固定主机公钥，未指定时会核对运行账户的 `known_hosts`。服务账户与桌面账户可能使用不同的文件。
 - 独立运行时，开放局域网需配置和 `--allow-lan`，开启 TUN 需配置、`--tun` 及系统权限。不要同时运行两个接管默认路由的 TUN。使用 `auto-route` 时请启用 `auto-detect-interface`。Linux 需要可用的 `/dev/net/tun` 和网络管理权限。
 - TUN 使用 lwIP。兼容模式接受 `system`、`gvisor` 和 `mips` 的配置写法，启用时会记录警告并使用 lwIP。`strict-route` 不会额外配置系统防火墙。对严格路由、特定协议栈或防泄漏有强制要求的环境，请先验证实际策略。
 - TCP 控制器仅接受回环地址并要求非空 `secret`。Unix 套接字使用绝对路径，Windows 支持 `-ext-ctl-pipe` 和 Verge 服务的管道访问控制。Seoto 的本地状态文件以 `.seoto-` 开头，和 mihomo 的持久化数据分别保存。
-- [控制接口对照测试](tests/integration/mihomo_check.py)中，五组规则启停的路由结果、命中次数和响应状态与 mihomo 1.19.36 一致。测试配置下，`/configs` 不再缺少 `tun.inet6-address`，此前五项默认值差异也已消除。此结论限于该测试覆盖的字段和配置。`/restart`、`/upgrade`、`/upgrade/ui` 返回 501，重启和升级请由外部管理。
+- 在五组规则启停测试中，Seoto 的路由结果、命中次数和响应状态与 mihomo 1.19.36 一致。测试配置下，`/configs` 包含 `tun.inet6-address`，此前五项默认值差异也已消除。`/restart`、`/upgrade`、`/upgrade/ui` 返回 501，重启和升级请由外部管理。
 - 提交问题时请提供系统、架构、版本和脱敏后的最小复现。请删除订阅链接、密码、UUID、节点地址和控制器密钥。
 
 ### 平台验证
@@ -274,18 +274,27 @@ Seoto 通过共享只读地理数据库、复用连接、延迟分配和跳过�
 cargo build --locked --profile compact
 ./target/compact/seoto --version
 ./target/compact/seoto -t -f example.yaml
-python3 tests/integration/smoke.py --seoto target/compact/seoto
 ```
 
-回环测试使用临时端口和合成配置，覆盖 TCP、UDP、代理认证、Fake-IP 和规则分流。macOS 可另外运行以下检查。
+### 测试
+
+使用 Cargo 运行 Rust 测试。还可用 Python 3 运行回环测试，通过临时端口和模拟配置检查 TCP、UDP、代理认证、Fake-IP 和规则分流。
 
 ```fish
 cargo test --locked
-python3 tests/integration/controller_check.py --seoto target/compact/seoto
-python3 tests/integration/mihomo_check.py --seoto target/compact/seoto
+python3 tests/integration/smoke.py --seoto target/compact/seoto
+```
+
+在 macOS 上还可以用以下命令在临时目录中测试内核安装与恢复。
+
+```fish
 python3 -m unittest discover -s tests/integration -p 'test_verge_*.py'
 ```
 
-## 第三方源码
+## 许可证
+
+Seoto 的原创代码采用 [MIT 许可证](LICENSE)。第三方组件保留各自的许可证。
+
+### 第三方源码
 
 Seoto 使用 [meow-rs](https://github.com/meow-rs/meow-rs) 0.34.1 系列中的协议、DNS、策略组和传输组件，并包含本项目的适配。控制接口、入站调度、规则装配、转发和桌面平台路由管理在本仓库中实现。原项目许可与声明见 [meow-rs](vendor/LICENSE)、[lwIP](vendor/crates/meow-lwip/COPYING)、[AnyTLS](vendor/crates/meow-anytls/LICENSE)、[WireGuard](vendor/crates/meow-wireguard/LICENSE) 和 [shadowsocks](vendor/shadowsocks/LICENSE)。发布包另附 `THIRD_PARTY_NOTICES.txt`。

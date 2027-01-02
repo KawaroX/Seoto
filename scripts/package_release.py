@@ -80,6 +80,7 @@ def archive(out, version, target, exe, notices):
     if target.startswith("darwin") and sys.platform == "darwin":
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(exe)], check=True)
     files = {binary: data, "example.yaml": (ROOT / "example.yaml").read_bytes(),
+             "LICENSE": (ROOT / "LICENSE").read_bytes(),
              "README.md": (ROOT / "README.md").read_bytes(),
              "README.zh-CN.md": (ROOT / "README.zh-CN.md").read_bytes(),
              "THIRD_PARTY_NOTICES.txt": notices,

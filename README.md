@@ -248,12 +248,12 @@ The original scripts are included in each archive. Use the same service mode as 
 ### Migrating from mihomo
 
 - **Compatibility mode.** Seoto implements a subset of the mihomo CLI and controller API. It enables compatibility mode when launched as `mihomo`, `verge-mihomo`, `verge-mihomo-alpha` or the corresponding `.exe` name. You can also pass `--mihomo-compat` or `--compatibility`. Outside isolated mode, these options honor the profile’s LAN and TUN settings.
-- **VLESS XHTTP.** HTTP/1.1, HTTP/2 and HTTP/3 are supported. In `stream-up` and `packet-up` modes, `xhttp-opts.download-settings` can specify a separate downstream server, path, TLS settings, ALPN and connection reuse policy. In `stream-one` mode both directions share one stream. See the [downstream parser](src/outbound/vless/download.rs) and [interoperability tests](tests/integration/transport_check.py).
+- **VLESS XHTTP.** HTTP/1.1, HTTP/2 and HTTP/3 are supported. In `stream-up` and `packet-up` modes, [`xhttp-opts.download-settings`](src/outbound/vless/download.rs) can specify a separate downstream server, path, TLS settings, ALPN and connection reuse policy. In `stream-one` mode both directions share one stream.
 - **WireGuard and SSH.** [WireGuard](src/outbound/wireguard.rs) supports one peer, IPv4 and IPv6, TCP and UDP, `reserved` and remote DNS. Multi-peer `peers` and AmneziaWG are unsupported. [SSH](src/outbound/ssh.rs) supports TCP forwarding with a password or an inline private key. Pin the server’s public key with `host-key` or use the running account’s `known_hosts`. A service account may use a different file from your desktop account.
 - **LAN and TUN.** In standalone mode, LAN access requires both the profile setting and `--allow-lan`. TUN requires the profile setting, `--tun` and OS permissions. Only one TUN should manage the default route at a time. Enable `auto-detect-interface` with `auto-route`. Linux requires `/dev/net/tun` and permission to manage networking.
 - **Routing limits.** Seoto uses lwIP. Compatibility mode accepts `system`, `gvisor` and `mips` as stack names, logs a warning and uses lwIP when TUN starts. The `strict-route` setting adds no firewall rules. Deployments that require a specific stack or leak prevention need separate safeguards.
 - **Local control.** The TCP controller requires a loopback address and a nonempty `secret`. Unix sockets use absolute paths. Windows supports `-ext-ctl-pipe` and the pipe access controls supplied by the Clash Verge Rev service. Seoto stores its state separately from mihomo in files prefixed with `.seoto-`.
-- **API coverage.** In the [controller comparison](tests/integration/mihomo_check.py), routing decisions, hit counts and response statuses matched mihomo 1.19.36 in five rule toggling cases. For the tested profile, `/configs` includes `tun.inet6-address` and the five previously differing defaults now match. The comparison covers only the tested fields and profile. Manage restarts and upgrades externally. The endpoints `/restart`, `/upgrade` and `/upgrade/ui` return 501.
+- **API coverage.** In five tests that enabled or disabled rules, Seoto matched mihomo 1.19.36 on routing decisions, hit counts and response statuses. For the tested profile, `/configs` includes `tun.inet6-address` and the five previously differing defaults now match. Manage restarts and upgrades externally. The endpoints `/restart`, `/upgrade` and `/upgrade/ui` return 501.
 - **Reporting issues.** Include the OS, architecture, version and a minimal example. Remove subscription URLs, passwords, UUIDs, server addresses and controller secrets before posting.
 
 ### Platform tests
@@ -279,19 +279,28 @@ The repository pins the Rust toolchain and dependencies in `Cargo.lock`. Install
 cargo build --locked --profile compact
 ./target/compact/seoto --version
 ./target/compact/seoto -t -f example.yaml
-python3 tests/integration/smoke.py --seoto target/compact/seoto
 ```
 
-The loopback tests use temporary ports and synthetic profiles to cover TCP, UDP, proxy authentication, Fake-IP and routing. Additional tests on macOS include the controller and installer checks below.
+### Tests
+
+Run the Rust tests with Cargo. The optional Python 3 loopback tests use temporary ports and synthetic profiles to exercise TCP, UDP, proxy authentication, Fake-IP and routing.
 
 ```fish
 cargo test --locked
-python3 tests/integration/controller_check.py --seoto target/compact/seoto
-python3 tests/integration/mihomo_check.py --seoto target/compact/seoto
+python3 tests/integration/smoke.py --seoto target/compact/seoto
+```
+
+On macOS, run the installer and rollback tests in temporary directories.
+
+```fish
 python3 -m unittest discover -s tests/integration -p 'test_verge_*.py'
 ```
 
-## Third-party code
+## License
+
+Seoto’s original code is available under the [MIT License](LICENSE). Third-party components retain their own licenses.
+
+### Third-party code
 
 Seoto uses adapted protocol, DNS, proxy group and transport components from [meow-rs](https://github.com/meow-rs/meow-rs) 0.34.1. This repository implements the controller, inbound dispatch, rule assembly, forwarding and desktop route management.
 
