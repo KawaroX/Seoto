@@ -1,3 +1,4 @@
+mod download;
 use super::{Dialer, EchDns, Endpoint, ech::H3Key, flag, integer, mapping, required, string};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
@@ -230,12 +231,13 @@ fn reuse_settings(value: &Value) -> Result<(ReuseSettings, Option<Duration>)> {
     Ok((settings, keepalive.flatten()))
 }
 
-fn xhttp(opts: &Value, sni: &str, tls: bool, reality: bool, h3: bool) -> Result<Path> {
+fn xhttp(opts: &Value, sni: &str, tls: bool, reality: bool, h3: bool, http1: bool) -> Result<Path> {
     let mut hosts = strings(&opts["host"])?;
     if hosts.is_empty() || hosts == [""] {
         hosts = vec![sni.to_owned()];
     }
     let mode = match string(opts, "mode")?.unwrap_or("auto") {
+        "" | "auto" if reality && !download::fields(opts)?.is_null() => "stream-up",
         "" | "auto" if reality => "stream-one",
         "" | "auto" => "packet-up",
         mode => mode,
@@ -256,7 +258,9 @@ fn xhttp(opts: &Value, sni: &str, tls: bool, reality: bool, h3: bool) -> Result<
                 continue;
             }
             match key.as_str() {
-                "host" | "path" | "mode" | "headers" => (),
+                "host" | "path" | "mode" | "headers" | "download-settings" | "downloadSettings" => {
+                    ()
+                }
                 "no-grpc-header" | "noGRPCHeader" => {
                     config.no_grpc_header = flag(opts, key, false)?
                 }
@@ -290,7 +294,7 @@ fn xhttp(opts: &Value, sni: &str, tls: bool, reality: bool, h3: bool) -> Result<
             keepalive,
         }
     } else {
-        Path::XhttpH2(config, reuse, keepalive)
+        Path::XhttpTcp(config, reuse, keepalive, http1)
     })
 }
 
@@ -299,7 +303,12 @@ enum Path {
     Ws(WsConfig),
     H2(H2Config),
     Grpc(GrpcConfig),
-    XhttpH2(XhttpConfig, Option<Box<ReuseSettings>>, Option<Duration>),
+    XhttpTcp(
+        XhttpConfig,
+        Option<Box<ReuseSettings>>,
+        Option<Duration>,
+        bool,
+    ),
     H3 {
         config: XhttpConfig,
         reuse: Option<Box<ReuseSettings>>,
@@ -318,10 +327,16 @@ struct Spec {
     dialer: Dialer,
     tls: Option<TlsConfig>,
     path: Path,
+    download: Option<Arc<download::Settings>>,
 }
 
 impl Spec {
     fn instantiate(&self, ech: Option<Arc<[u8]>>) -> Result<VlessAdapter> {
+        let download = self
+            .download
+            .as_ref()
+            .map(|settings| settings.make(&self.dialer, ech.clone()))
+            .transpose()?;
         let transport = match &self.path {
             Path::H3 {
                 config,
@@ -360,12 +375,15 @@ impl Spec {
                         .with_pool(**config)
                         .map_err(|_| anyhow!("invalid H3 reuse config"))?;
                 }
+                if let Some(dl) = download {
+                    layer = layer.with_download(dl);
+                }
                 VlessTransport::XhttpH3(Box::new(layer))
             }
             other => {
                 let mut chain = TransportChain::empty();
                 if let Some(mut tls) = self.tls.clone() {
-                    tls.ech = ech.map(|list| EchOpts::Config(list.to_vec()));
+                    tls.ech = ech.clone().map(|list| EchOpts::Config(list.to_vec()));
                     chain.push(Box::new(
                         TlsLayer::new(&tls).map_err(|_| anyhow!("invalid TLS configuration"))?,
                     ));
@@ -378,12 +396,27 @@ impl Spec {
                     )),
                     Path::H2(cfg) => chain.push(Box::new(H2Layer::new(cfg.clone()))),
                     Path::Grpc(cfg) => chain.push(Box::new(GrpcLayer::new(cfg.clone()))),
-                    Path::XhttpH2(cfg, reuse, period) => {
+                    Path::XhttpTcp(cfg, reuse, period, http1) => {
                         let mut layer = XhttpLayer::new(cfg.clone()).with_keepalive(*period);
                         if let Some(config) = reuse {
                             layer = layer
                                 .with_reuse(**config)
                                 .map_err(|_| anyhow!("invalid H2 reuse config"))?;
+                        }
+                        if *http1 {
+                            let mut tls = self.tls.clone();
+                            if let Some(t) = &mut tls {
+                                t.ech = ech.map(|list| EchOpts::Config(list.to_vec()));
+                            }
+                            layer = layer.with_http1(download::connector(
+                                self.server.clone(),
+                                self.port,
+                                self.dialer.clone(),
+                                tls,
+                            )?);
+                        }
+                        if let Some(dl) = download {
+                            layer = layer.with_download(dl);
                         }
                         chain.push(Box::new(layer));
                     }
@@ -441,6 +474,7 @@ pub(super) fn build(
     };
     let alpn = strings(&node["alpn"])?;
     let h3 = network == "xhttp" && alpn == ["h3"];
+    let http1 = network == "xhttp" && (alpn == ["http/1.1"] || (!tls && alpn.is_empty()));
     ensure!(
         reality.is_null() || (tls && !h3),
         "REALITY requires TLS over TCP"
@@ -453,7 +487,8 @@ pub(super) fn build(
         "h2" => Path::H2(super::stream::h2(node, e.sni)?),
         "xhttp" => {
             ensure!(
-                h3 || alpn.is_empty()
+                h3 || http1
+                    || alpn.is_empty()
                     || (alpn.iter().any(|s| s == "h2")
                         && alpn.iter().all(|s| s == "h2" || s == "http/1.1")),
                 "unsupported XHTTP ALPN combination"
@@ -464,6 +499,7 @@ pub(super) fn build(
                 tls,
                 !reality.is_null(),
                 h3,
+                http1,
             )?
         }
         _ => bail!("unsupported VLESS network"),
@@ -474,6 +510,7 @@ pub(super) fn build(
         config.ech_required = required_ech;
         config.alpn = match network {
             "ws" => vec!["http/1.1".into()],
+            "xhttp" if http1 => vec!["http/1.1".into()],
             "xhttp" | "grpc" | "h2" if !h3 => vec!["h2".into()],
             _ => alpn,
         };
@@ -495,6 +532,7 @@ pub(super) fn build(
     } else {
         None
     };
+    let download = download::Settings::parse(node, &e, &path, tls.as_ref(), dns)?;
     // Recovery belongs to the physical proxy hop, never a named front,
     // a user-selected DIRECT target or an internal health check.
     let dialer = if !h3 && !e.dialer.is_proxy() {
@@ -513,6 +551,7 @@ pub(super) fn build(
         dialer,
         tls,
         path,
+        download,
     };
     if required_ech {
         if let Some(raw) = string(ech, "config")? {
@@ -792,6 +831,7 @@ mod reuse_tests {
                 encryption: None,
                 dialer: Arc::new(DirectDialer),
                 tls: Some(tls),
+                download: None,
                 path: Path::H3 {
                     config: XhttpConfig::default(),
                     reuse: None,

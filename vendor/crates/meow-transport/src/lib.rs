@@ -301,6 +301,18 @@ pub fn try_split_stream(
 /// The trait is object-safe: `Box<dyn Transport>` is valid.
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync {
+    /// Split transports can own additional connections that must use the
+    /// caller's dialer and probe isolation.
+    fn dials_extra(&self) -> bool {
+        false
+    }
+    async fn connect_internal(
+        &self,
+        inner: Box<dyn Stream>,
+        _internal: bool,
+    ) -> Result<Box<dyn Stream>> {
+        self.connect(inner).await
+    }
     /// Wrap `inner` with this transport layer and return the upgraded stream.
     async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>>;
 

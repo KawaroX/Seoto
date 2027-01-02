@@ -28,7 +28,7 @@ use crate::mux::{DialFn, MuxClient, MuxOptions, Protocol};
 #[cfg(feature = "mux")]
 use crate::stream_conn::StreamConn;
 use crate::transport_chain::TransportChain;
-use crate::vless::{addr_from_metadata, Cmd, VlessConn, VlessPacketConn};
+use crate::vless::{Cmd, VlessConn, VlessPacketConn, addr_from_metadata};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -438,7 +438,8 @@ impl VlessAdapter {
             let stream = chain.connect_shared(stream).await?;
             self.encrypt(stream).await?
         } else {
-            self.wrap_stream(stream).await?
+            self.encrypt(chain.connect_internal(stream, internal).await?)
+                .await?
         };
         phases.transport_ms = t.elapsed().as_secs_f64() * 1000.0;
         Ok((stream, phases))
@@ -639,6 +640,11 @@ impl ProxyAdapter for VlessAdapter {
             debug!("VLESS mux bypassed on relay-supplied stream (single-use)");
         }
         let t0 = Instant::now();
+        if self.transport.tcp()?.dials_extra() {
+            return Err(MeowError::NotSupported(
+                "XHTTP split connections cannot bypass a relay".into(),
+            ));
+        }
         let stream = self.wrap_stream(Box::new(stream)).await?;
         let t1 = Instant::now();
         let conn = self.handshake_tcp(stream, metadata).await?;

@@ -14,8 +14,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinHandle;
 
 use super::packet::PacketUpload;
-use crate::h2_common::{h2_to_io, H2Stream, RecvState, StatusPolicy, StreamLease, WRITE_STASH_CAP};
 use crate::Stream;
+use crate::h2_common::{H2Stream, RecvState, StatusPolicy, StreamLease, WRITE_STASH_CAP, h2_to_io};
 
 /// First upload failure seen by a split tunnel. Wakes a parked downlink
 /// reader so an upload rejection (non-200 POST, h2 reset) surfaces instead of
@@ -500,9 +500,9 @@ pub(super) struct XhttpSplitStream<D = H2Stream> {
     downlink_idle_armed: bool,
 }
 
-impl XhttpSplitStream {
+impl<D: XhttpDownlink> XhttpSplitStream<D> {
     pub(super) fn stream_up(
-        down: H2Stream,
+        down: D,
         send: h2::SendStream<Bytes>,
         response: h2::client::ResponseFuture,
         failure: Arc<FailureState>,
@@ -748,8 +748,8 @@ mod tests {
 
     #[tokio::test]
     async fn packet_up_half_close_reaps_idle_downlink_and_releases_lease() {
-        use crate::xhttp::{XhttpConfig, XhttpLayer};
         use crate::Transport as _;
+        use crate::xhttp::{XhttpConfig, XhttpLayer};
         use tokio::io::AsyncReadExt as _;
 
         const PAYLOAD_SIZE: usize = 300_000;
@@ -909,8 +909,8 @@ mod tests {
 
     #[tokio::test]
     async fn packet_up_half_close_preserves_active_streaming_downlink() {
-        use crate::xhttp::{XhttpConfig, XhttpLayer};
         use crate::Transport as _;
+        use crate::xhttp::{XhttpConfig, XhttpLayer};
         use tokio::io::AsyncReadExt as _;
 
         let (client_io, server_io) = tokio::io::duplex(256 * 1024);

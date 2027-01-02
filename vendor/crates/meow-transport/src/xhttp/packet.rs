@@ -6,19 +6,20 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{ready, Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWrite;
 use tokio::sync::oneshot;
-use tokio::task::{coop, JoinHandle, JoinSet};
+use tokio::task::{JoinHandle, JoinSet, coop};
 
 use super::request::RequestFactory;
 use super::split::{FailureState, SendHalf};
-use super::{draw_range, XhttpConfig};
-use crate::h2_common::{H2Stream, RecvState, SharedH2, StatusPolicy, UploadReservation};
+use super::{XhttpConfig, draw_range};
+use crate::h2_common::{RecvState, SharedH2, StatusPolicy, UploadReservation};
 use crate::{Stream, TransportError};
 
+pub(super) const POST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 const WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Cap on concurrently in-flight POST response monitors. Xray/mihomo servers
@@ -521,13 +522,13 @@ impl Drop for PacketUpload {
 
 /// Open a packet-up stream over shared HTTP/2 (`down` is the GET body).
 pub(super) fn open_h2_packet_stream(
-    down: H2Stream,
+    down: impl super::XhttpDownlink,
     config: &XhttpConfig,
     session: SharedH2,
     factory: RequestFactory,
     session_id: String,
     failure: Arc<FailureState>,
-    reservation: UploadReservation,
+    reservation: Option<UploadReservation>,
 ) -> Box<dyn Stream> {
     let sender: Arc<dyn XhttpPacketSender> = Arc::new(H2PacketSender {
         session,
@@ -542,7 +543,7 @@ pub(super) fn open_h2_packet_stream(
         session_id,
         interval,
         Arc::clone(&failure),
-        Some(reservation),
+        reservation,
     );
     super::split::packet_stream(down, upload, failure)
 }

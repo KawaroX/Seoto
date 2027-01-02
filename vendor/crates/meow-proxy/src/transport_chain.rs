@@ -45,10 +45,20 @@ impl TransportChain {
 
     /// Apply all layers in order to `raw`, returning the fully-wrapped stream.
     pub async fn connect(&self, raw: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
+        self.connect_internal(raw, false).await
+    }
+    pub(crate) fn dials_extra(&self) -> bool {
+        self.layers.iter().any(|layer| layer.dials_extra())
+    }
+    pub(crate) async fn connect_internal(
+        &self,
+        raw: Box<dyn Stream>,
+        internal: bool,
+    ) -> Result<Box<dyn Stream>> {
         let mut stream = raw;
         for layer in &self.layers {
             stream = layer
-                .connect(stream)
+                .connect_internal(stream, internal)
                 .await
                 .map_err(crate::transport_to_proxy_err)?;
         }

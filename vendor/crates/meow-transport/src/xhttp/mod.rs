@@ -6,6 +6,11 @@
 //!
 //! upstream: transport/internet/splithttp/dialer.go
 
+// HTTP/1.1 framing adapted from meow-rs/meow-rs@43994398 (MIT).
+mod download;
+mod h1;
+mod h1_stream;
+pub use download::{Download, Reader, TcpDownload, XhttpConnector};
 mod packet;
 mod request;
 pub mod reuse;
@@ -181,6 +186,8 @@ pub struct XhttpLayer {
     config: XhttpConfig,
     /// Tunnels share one h2 connection, as Xray's xmux does: no new TCP +
     /// TLS/REALITY handshake per tunnel.
+    http1: Option<XhttpConnector>,
+    download: Option<std::sync::Arc<dyn Download>>,
     session: SharedH2Slot,
     pool: Option<Box<ReusePool<SharedH2Slot>>>,
     keepalive: Option<std::time::Duration>,
@@ -191,6 +198,8 @@ impl XhttpLayer {
     pub fn new(config: XhttpConfig) -> Self {
         Self {
             config,
+            http1: None,
+            download: None,
             session: SharedH2Slot::default(),
             pool: None,
             keepalive: None,
@@ -210,20 +219,25 @@ impl XhttpLayer {
     }
 
     /// Open one tunnel stream on `session`, dispatching on the resolved mode.
-    async fn open_h2(&self, session: &SharedH2, wait: bool) -> Result<Box<dyn Stream>> {
+    async fn open_h2(
+        &self,
+        session: &SharedH2,
+        wait: bool,
+        internal: bool,
+    ) -> Result<Box<dyn Stream>> {
         validate_config(&self.config)?;
         let mode = XhttpMode::parse(&self.config.mode)?;
         let factory = RequestFactory::with_random_host(self.config.clone());
         match mode {
             XhttpMode::StreamOne => self.open_stream_one(session, wait, &factory).await,
-            XhttpMode::StreamUp => self.open_stream_up(session, wait, &factory).await,
-            XhttpMode::PacketUp => self.open_packet_up(session, wait, &factory).await,
+            XhttpMode::StreamUp => self.open_stream_up(session, wait, &factory, internal).await,
+            XhttpMode::PacketUp => self.open_packet_up(session, wait, &factory, internal).await,
         }
     }
 
     async fn reuse_conn(&self, slot: &SharedH2Slot) -> Option<Box<dyn Stream>> {
         let session = slot.live().await?;
-        match self.open_h2(&session, false).await {
+        match self.open_h2(&session, false, false).await {
             Ok(stream) => Some(stream),
             Err(error) => {
                 // Capacity exhaustion is not a broken connection: keep the
@@ -273,9 +287,20 @@ impl XhttpLayer {
         session: &SharedH2,
         wait: bool,
         factory: &RequestFactory,
+        internal: bool,
     ) -> Result<Box<dyn Stream>> {
         let session_id = generate_session_id();
         let failure = FailureState::new();
+        if let Some(dl) = &self.download {
+            let post = factory.build(http::Method::POST, Some(&session_id), None, true)?;
+            let down = dl.open(&session_id, internal).await?;
+            let (response, send, lease) = session
+                .send_request(post, wait, false, TransportError::Xhttp)
+                .await?;
+            return Ok(Box::new(XhttpSplitStream::stream_up(
+                down, send, response, failure, lease,
+            )));
+        }
         // Build both requests and reserve both stream slots before putting
         // anything on the wire: a GET sent without room for its POST would
         // orphan a server session and falsely suspect a healthy connection.
@@ -316,9 +341,22 @@ impl XhttpLayer {
         session: &SharedH2,
         wait: bool,
         factory: &RequestFactory,
+        internal: bool,
     ) -> Result<Box<dyn Stream>> {
         let session_id = generate_session_id();
         let failure = FailureState::new();
+        if let Some(dl) = &self.download {
+            let down = dl.open(&session_id, internal).await?;
+            return Ok(packet::open_h2_packet_stream(
+                down,
+                &self.config,
+                session.clone(),
+                factory.clone(),
+                session_id,
+                failure,
+                None,
+            ));
+        }
         let get_request = factory.build(http::Method::GET, Some(&session_id), None, false)?;
         let (get_lease, reservation) = session
             .acquire_packet_up_lease(wait, TransportError::Xhttp)
@@ -334,7 +372,7 @@ impl XhttpLayer {
             factory.clone(),
             session_id,
             failure,
-            reservation,
+            Some(reservation),
         ))
     }
 }
@@ -410,10 +448,28 @@ impl Transport for XhttpLayer {
     }
 
     async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
-        self.dial(inner, None).await
+        self.connect_internal(inner, false).await
+    }
+
+    fn dials_extra(&self) -> bool {
+        self.download.is_some() || (self.http1.is_some() && self.config.mode != "stream-one")
+    }
+
+    async fn connect_internal(
+        &self,
+        inner: Box<dyn Stream>,
+        internal: bool,
+    ) -> Result<Box<dyn Stream>> {
+        if let Some(connector) = &self.http1 {
+            return self.open_http1(inner, connector, internal).await;
+        }
+        self.dial(inner, None, internal).await
     }
 
     async fn connect_shared(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
+        if self.http1.is_some() {
+            return self.connect(inner).await;
+        }
         // Single-flight on a slot miss: without the gate two concurrent
         // misses each dial and `set` last-writer-wins, orphaning a conn.
         // The second caller re-checks `reuse` behind the gate and opens a
@@ -426,7 +482,7 @@ impl Transport for XhttpLayer {
             let _gate = slot.dial.lock().await;
             match self.reuse_conn(slot).await {
                 Some(stream) => stream,
-                None => self.dial(inner, Some(slot)).await?,
+                None => self.dial(inner, Some(slot), false).await?,
             }
         };
         Ok(match lease {
@@ -436,6 +492,9 @@ impl Transport for XhttpLayer {
     }
 
     fn reset(&self) {
+        if let Some(dl) = &self.download {
+            dl.reset();
+        }
         self.session.clear();
         if let Some(pool) = &self.pool {
             pool.reset(SharedH2Slot::clear);
@@ -450,6 +509,7 @@ impl XhttpLayer {
         &self,
         mut inner: Box<dyn Stream>,
         slot: Option<&SharedH2Slot>,
+        internal: bool,
     ) -> Result<Box<dyn Stream>> {
         crate::enable_bulk_read(&mut *inner);
         // Configuration errors surface before the h2 handshake.
@@ -487,7 +547,7 @@ impl XhttpLayer {
         if mode != XhttpMode::StreamOne {
             session.wait_ready(TransportError::Xhttp).await?;
         }
-        let stream = self.open_h2(&session, true).await?;
+        let stream = self.open_h2(&session, true, internal).await?;
         if let (Some(slot), Some(generation)) = (slot, generation) {
             slot.set(session, generation);
         }
@@ -939,7 +999,7 @@ mod tests {
             let _ = probe_resp.await;
 
             let layer = XhttpLayer::new(config.clone());
-            assert!(layer.open_h2(&session, false).await.is_err());
+            assert!(layer.open_h2(&session, false, false).await.is_err());
             assert_eq!(session.open_count(), 0);
             assert!(
                 !session.is_suspect(),

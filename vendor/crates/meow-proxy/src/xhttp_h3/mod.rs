@@ -17,12 +17,12 @@ use meow_common::ProxyPacketConn;
 use meow_transport::datagram::SocketIo;
 use meow_transport::xhttp::reuse::{ReusePool, ReuseSettings};
 use meow_transport::xhttp::{
-    packet_stream_external, split_stream, validate_config, FailureState, RequestFactory,
-    XhttpConfig, XhttpMode, XhttpPacketSender,
+    Download, FailureState, Reader, RequestFactory, XhttpConfig, XhttpMode, XhttpPacketSender,
+    packet_stream_external, split_stream, validate_config,
 };
 use meow_transport::{Result as TransportResult, Stream, TransportError};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
@@ -253,6 +253,7 @@ enum QuicTls {
 
 /// XHTTP transport layer over HTTP/3 (QUIC).
 pub struct XhttpH3Layer {
+    download: Option<Arc<dyn Download>>,
     config: XhttpH3Config,
     quic_tls: QuicTls,
     /// `None` when the SNI is an IP literal (no SNI; SAN verified by address).
@@ -318,6 +319,7 @@ impl XhttpH3Layer {
         }
         let ip = meow_common::metadata_ip_literal(&config.server_name);
         Self {
+            download: None,
             quic_server_name: ip.is_none().then(|| config.server_name.clone()),
             config,
             quic_tls,
@@ -630,14 +632,41 @@ impl XhttpH3Layer {
         }))
     }
 
+    pub fn with_download(mut self, download: Arc<dyn Download>) -> Self {
+        self.download = Some(download);
+        self
+    }
+
+    async fn get_on(
+        &self,
+        id: &str,
+        connection: &Arc<H3Connection>,
+        factory: &RequestFactory,
+        submitted: &mut bool,
+        internal: bool,
+    ) -> TransportResult<Reader> {
+        if let Some(download) = &self.download {
+            // A downlink GET is observable. It is unsafe to retry the pair
+            // with another session ID after the server has received it.
+            *submitted = true;
+            return download.open(id, internal).await;
+        }
+        let headers =
+            encode_h3_request(&factory.build(http::Method::GET, Some(id), None, false)?)?;
+        let (stream, status) = open_streaming(&connection.cmd_tx, headers, true, submitted).await?;
+        Ok(Reader::new(H3GateRead::new(stream, status)))
+    }
+
     async fn open_on(
         &self,
         connection: Arc<H3Connection>,
         factory: &RequestFactory,
         submitted: &mut bool,
+        internal: bool,
     ) -> TransportResult<Box<dyn Stream>> {
         let mode = XhttpMode::parse(&self.config.xhttp.mode)?;
         if mode != XhttpMode::StreamOne
+            && self.download.is_none()
             && connection
                 .shared
                 .credit
@@ -661,15 +690,9 @@ impl XhttpH3Layer {
                 let failure = FailureState::new();
                 // quiche owns its encoded fields. Release the original
                 // request (including any padding) before waiting for credit.
-                let get_headers = encode_h3_request(&factory.build(
-                    http::Method::GET,
-                    Some(&session_id),
-                    None,
-                    false,
-                )?)?;
-                let (get_stream, get_status) =
-                    open_streaming(&connection.cmd_tx, get_headers, true, submitted).await?;
-                let down = H3GateRead::new(get_stream, get_status);
+                let down = self
+                    .get_on(&session_id, &connection, factory, submitted, internal)
+                    .await?;
 
                 let post_headers = encode_h3_request(&factory.build(
                     http::Method::POST,
@@ -685,15 +708,9 @@ impl XhttpH3Layer {
             XhttpMode::PacketUp => {
                 let session_id = meow_transport::xhttp::generate_session_id();
                 let failure = FailureState::new();
-                let get_headers = encode_h3_request(&factory.build(
-                    http::Method::GET,
-                    Some(&session_id),
-                    None,
-                    false,
-                )?)?;
-                let (get_stream, get_status) =
-                    open_streaming(&connection.cmd_tx, get_headers, true, submitted).await?;
-                let down = H3GateRead::new(get_stream, get_status);
+                let down = self
+                    .get_on(&session_id, &connection, factory, submitted, internal)
+                    .await?;
                 let sender: Arc<dyn XhttpPacketSender> = Arc::new(H3PacketSender::new(
                     Arc::clone(&connection),
                     Arc::clone(&failure),
@@ -805,7 +822,7 @@ impl XhttpH3Layer {
         can_replace: bool,
     ) -> TransportResult<Option<Box<dyn Stream>>> {
         let needed = match XhttpMode::parse(&self.config.xhttp.mode) {
-            Ok(XhttpMode::StreamUp | XhttpMode::PacketUp) => 2,
+            Ok(XhttpMode::StreamUp | XhttpMode::PacketUp) if self.download.is_none() => 2,
             _ => 1,
         };
         let generation = slot.generation();
@@ -838,7 +855,7 @@ impl XhttpH3Layer {
         let factory = RequestFactory::with_random_host(self.config.xhttp.clone());
         let mut submitted = false;
         let opened = self
-            .open_on(Arc::clone(&connection), &factory, &mut submitted)
+            .open_on(Arc::clone(&connection), &factory, &mut submitted, false)
             .await;
         if slot.generation() != generation {
             // A split-mode GET may already be on the wire. Do not retry it.
@@ -907,7 +924,8 @@ impl XhttpH3Layer {
         validate_config(&self.config.xhttp)?;
         let factory = RequestFactory::with_random_host(self.config.xhttp.clone());
         let connection = self.dial_fresh(internal).await?;
-        self.open_on(connection, &factory, &mut false).await
+        self.open_on(connection, &factory, &mut false, internal)
+            .await
     }
 
     /// Reuse a healthy connection and serialize concurrent cold dials.
@@ -1020,7 +1038,7 @@ impl XhttpH3Layer {
         let factory = RequestFactory::with_random_host(self.config.xhttp.clone());
         let (connection, generation) = self.dial_current(slot, deadline).await?;
         let stream = self
-            .open_on(Arc::clone(&connection), &factory, &mut false)
+            .open_on(Arc::clone(&connection), &factory, &mut false, false)
             .await?;
         if !slot.set(connection, generation) {
             // Opening a stream can send HTTP headers. No retry past this point.
@@ -1030,10 +1048,47 @@ impl XhttpH3Layer {
     }
 
     pub fn reset(&self) {
+        if let Some(dl) = &self.download {
+            dl.reset();
+        }
         self.slot.clear();
         if let Some(pool) = &self.pool {
             pool.reset(H3Slot::clear);
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl Download for XhttpH3Layer {
+    async fn open(&self, id: &str, internal: bool) -> TransportResult<Reader> {
+        let factory = RequestFactory::with_random_host(self.config.xhttp.clone());
+        if internal || self.config.dialer.is_some() {
+            let connection = self.dial_fresh(internal).await?;
+            return self
+                .get_on(id, &connection, &factory, &mut false, internal)
+                .await;
+        }
+        let lease = self.pool.as_ref().map(|p| p.reserve());
+        let slot = lease.as_ref().map_or(&self.slot, |r| r.slot());
+        let deadline = Instant::now() + H3_CONNECT_TIMEOUT;
+        let guard = timeout_at(deadline, slot.dial.lock())
+            .await
+            .map_err(|_| Self::dial_timeout())?;
+        let (connection, generation) = match slot.live(1) {
+            Some(c) => (c, slot.generation()),
+            None => self.dial_current(slot, deadline).await?,
+        };
+        let stream = self
+            .get_on(id, &connection, &factory, &mut false, false)
+            .await?;
+        if !slot.set(connection, generation) {
+            return Err(Self::reset_error());
+        }
+        drop(guard);
+        Ok(stream.reserved(lease))
+    }
+    fn reset(&self) {
+        XhttpH3Layer::reset(self);
     }
 }
 
@@ -1193,9 +1248,11 @@ mod reuse_tests {
         else {
             panic!("expected POST");
         };
-        assert!(stream_reply
-            .send(Err(io::Error::other("POST rejected")))
-            .is_ok());
+        assert!(
+            stream_reply
+                .send(Err(io::Error::other("POST rejected")))
+                .is_ok()
+        );
         assert!(
             matches!(opening.await, Err(TransportError::Xhttp(s)) if s.contains("POST rejected"))
         );

@@ -189,6 +189,11 @@ impl<S: Send + Sync + 'static> Reservation<S> {
         &self.slot
     }
 
+    pub fn hold(mut self) -> Box<dyn Send + Sync> {
+        self.committed = true;
+        Box::new(self)
+    }
+
     pub fn attach(mut self, stream: Box<dyn Stream>) -> Box<dyn Stream> {
         self.committed = true;
         Box::new(Leased {
