@@ -80,11 +80,13 @@ pub struct Profile {
     pub(crate) cors_allow_origins: Option<crate::control::Origins>,
     pub external_controller: Option<String>,
     pub external_controller_unix: Option<PathBuf>,
+    pub external_controller_pipe: Option<PathBuf>,
     pub secret: String,
     pub mode: Option<String>,
-    pub ipv6: bool,
+    pub ipv6: Option<bool>,
     pub dns: dns::Dns,
     pub(crate) hosts: dns::Hosts,
+    #[serde(default = "tun::omitted", deserialize_with = "tun::from_profile")]
     pub tun: tun::Config,
     pub proxies: Vec<Value>,
     pub proxy_groups: Vec<proxies::Group>,
@@ -181,7 +183,6 @@ pub struct Engine {
     pub dns_limit: Arc<tokio::sync::Semaphore>,
 }
 impl Engine {
-    #[cfg(target_os = "macos")]
     pub(crate) fn network_changed(&self) {
         self.ech.network_changed();
         meow_common::reset_sessions_reachable(self.map.values().cloned());
@@ -302,7 +303,7 @@ impl Engine {
         };
         drop(std::mem::take(&mut p.rules));
         drop(std::mem::take(&mut p.sub_rules));
-        p.dns.ipv6.get_or_insert(p.ipv6);
+        p.dns.ipv6.get_or_insert(p.ipv6.unwrap_or(false));
         use sha2::Digest;
         // Both reuse paths must agree on the egress. Toggling TUN may
         // change physical-interface binding without changing a DNS field.

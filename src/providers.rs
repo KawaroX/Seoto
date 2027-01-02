@@ -310,7 +310,7 @@ pub async fn load_for(
     let mut policy_keys = BTreeMap::new();
     let static_count = p.proxies.len();
     let mut routes = HashSet::new();
-    p.dns.ipv6.get_or_insert(p.ipv6);
+    p.dns.ipv6.get_or_insert(p.ipv6.unwrap_or(false));
     let dns_providers = p.dns.policy_providers();
     let mut fetcher = source::Fetcher::new(
         root,

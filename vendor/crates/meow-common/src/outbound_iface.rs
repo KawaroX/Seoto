@@ -207,7 +207,7 @@ pub fn install_outbound_interface(name: &str) -> io::Result<OutboundIfaceGuard> 
 /// Resolve a NUL-free interface name to its index; `None` = no such
 /// interface.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn interface_index(name: &str) -> io::Result<Option<u32>> {
+pub fn interface_index(name: &str) -> io::Result<Option<u32>> {
     let c_name =
         std::ffi::CString::new(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     // SAFETY: `c_name` is a valid NUL-terminated string for the call.
@@ -222,7 +222,7 @@ fn interface_index(name: &str) -> io::Result<Option<u32>> {
     clippy::unnecessary_wraps,
     reason = "signature shared with the other platforms' interface_index"
 )]
-fn interface_index(name: &str) -> io::Result<Option<u32>> {
+pub fn interface_index(name: &str) -> io::Result<Option<u32>> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex,
     };
@@ -244,7 +244,7 @@ fn interface_index(name: &str) -> io::Result<Option<u32>> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn interface_index(name: &str) -> io::Result<Option<u32>> {
+pub fn interface_index(name: &str) -> io::Result<Option<u32>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!(

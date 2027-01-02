@@ -91,6 +91,8 @@ fn stack_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Strin
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Config {
+    #[serde(skip)]
+    pub omitted: [bool; 3],
     pub enable: bool,
     /// Filled only by the validated enclosing profile, never by a request.
     #[serde(skip)]
@@ -121,6 +123,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            omitted: [false; 3],
             enable: false,
             fake_pool: None,
             device: String::new(),
@@ -141,6 +144,23 @@ impl Default for Config {
             extra: Default::default(),
         }
     }
+}
+
+pub(crate) fn omitted() -> Config {
+    Config {
+        omitted: [true; 3],
+        ..Default::default()
+    }
+}
+
+// Keep per-key presence until parse_for selects the native or compatibility
+// defaults. In particular, an explicit false and an empty list are choices.
+pub(crate) fn from_profile<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Config, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let omitted = ["auto-route", "dns-hijack", "stack"].map(|k| value.get(k).is_none());
+    let mut config: Config = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+    config.omitted = omitted;
+    Ok(config)
 }
 
 impl Config {

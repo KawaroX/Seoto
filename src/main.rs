@@ -92,6 +92,7 @@ struct Options {
     lan: bool,
     tun: bool,
     unix: Option<PathBuf>,
+    pipe: Option<PathBuf>,
     tcp: Option<String>,
     secret: Option<String>,
     workers: Option<usize>,
@@ -142,6 +143,9 @@ fn args() -> Result<Option<Options>> {
             "-ext-ctl-unix" | "--ext-ctl-unix" | "--external-controller-unix" => {
                 opt.unix = Some(val()?.into())
             }
+            "-ext-ctl-pipe" | "--ext-ctl-pipe" | "--external-controller-pipe" => {
+                opt.pipe = Some(val()?.into())
+            }
             "-ext-ctl" | "--ext-ctl" => opt.tcp = Some(val()?),
             "-secret" | "--secret" => opt.secret = Some(val()?),
             "--verbose" => VERBOSE.store(true, Ordering::Relaxed),
@@ -152,7 +156,7 @@ fn args() -> Result<Option<Options>> {
             "-h" | "--help" => {
                 println!(
                     "seoto [-t] (-f PATH | --verge) [-d GEO_DIRECTORY] [--isolated MIXED_PORT]
-           [--dns-port PORT] [--workers N] [--mihomo-compat] [--allow-lan] [--tun] [-ext-ctl-unix PATH]
+           [--dns-port PORT] [--workers N] [--mihomo-compat] [--allow-lan] [--tun] [-ext-ctl-unix PATH | -ext-ctl-pipe NAME]
 -t validates the profile offline. --verge reads the local generated profile and
 runs isolated on 127.0.0.1:17890 by default. Isolation turns off LAN, TUN and
 profile controllers. --dns-port adds a loopback DNS listener. --no-probes

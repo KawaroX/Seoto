@@ -126,11 +126,6 @@ def inspect(binary, seoto, config_view=None):
             status, content = call(c, path)
             if status == 200:
                 result["keys"][path] = sorted(content.keys())
-                if path == "/configs":
-                    result["inbound_tfo"] = content.get("inbound-tfo")
-                    result["geodata_mode"] = content.get("geodata-mode")
-                    result["geodata_loader"] = content.get("geodata-loader")
-                    result["geosite_matcher"] = content.get("geosite-matcher")
         for patch in (None, {"0": True}, {"0": False, "bad": True},
                       {"1": True}, {"0": False, "1": None}):
             status = None if patch is None else call(c, "/rules/disable", "PATCH", patch)[0]
@@ -147,6 +142,8 @@ def inspect(binary, seoto, config_view=None):
             # have been installed. Sample their state after actual forwarding.
             status, content = call(c, "/configs")
             require(status == 200 and content.get('mixed-port') == c.mixed, 'wrong mixed port')
+            for field in ("inbound-tfo", "geodata-mode", "geodata-loader", "geosite-matcher"):
+                result[field.replace("-", "_")] = content.get(field)
             config_view.update(content)
             config_view['mixed-port'] = '<bound>'
             result["keys"]["/configs"] = sorted(content)
@@ -180,6 +177,7 @@ def main():
         missing_config_fields=sorted(set(ref["keys"]["/configs"]) - set(candidate["keys"]["/configs"]))),indent=2))
     for k in ("rules","extra_fields","cases","inbound_tfo","geodata_mode","geodata_loader","geosite_matcher"):
         require(ref[k] == candidate[k], f"controller difference: {k}")
+    require(not dict(field_differences(expected, actual)), "configuration readback differs")
     require(candidate["inbound_tfo"] is True, "configured inbound TCP Fast Open is missing")
     require([case["passed"] for case in candidate["cases"]] == [False,True,True,False,False],
             "wrong route after disabling rules")

@@ -3,6 +3,8 @@
 mod cors;
 mod dns;
 mod logs;
+#[cfg(windows)]
+mod pipe;
 mod providers;
 
 use crate::{Engine, runtime::Runtime};
@@ -345,8 +347,12 @@ pub async fn serve(
                 router.layer(middleware::from_fn_with_state(runtime, cors::handle)),
             )
             .await?;
-            #[cfg(not(unix))]
-            anyhow::bail!("Unix sockets are unavailable on this platform");
+            #[cfg(windows)]
+            pipe::serve(
+                path,
+                router.layer(middleware::from_fn_with_state(runtime, cors::handle)),
+            )
+            .await?;
         }
         Ok::<_, anyhow::Error>(())
     };

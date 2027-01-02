@@ -37,6 +37,9 @@ fn read(path: &Path) -> Result<String> {
     Ok(s)
 }
 fn parse(text: &str) -> Result<Profile> {
+    parse_for(text, false)
+}
+fn parse_for(text: &str, compat: bool) -> Result<Profile> {
     ensure!(
         !text.trim().is_empty() && text.len() <= MAX,
         "invalid profile size"
@@ -44,7 +47,25 @@ fn parse(text: &str) -> Result<Profile> {
     // YAML errors can contain raw credential-bearing source lines.
     let mut profile: Profile = serde_saphyr::from_str(text)
         .map_err(|_| anyhow::anyhow!("invalid profile YAML or field type"))?;
-    profile.tun.file_addresses(profile.ipv6);
+    let ipv6 = *profile.ipv6.get_or_insert(compat);
+    if compat {
+        // Match the reference release only for omitted settings. Never rewrite
+        // explicit false, empty lists, configured agents or custom addresses.
+        profile
+            .global_ua
+            .get_or_insert_with(|| "clash.meta/v1.19.36".into());
+        if profile.tun.omitted[0] {
+            profile.tun.auto_route = true;
+        }
+        if profile.tun.omitted[1] {
+            profile.tun.dns_hijack = vec!["0.0.0.0:53".into()];
+        }
+        if profile.tun.omitted[2] {
+            profile.tun.stack = "mips".into();
+        }
+    }
+    profile.tun.omitted = [false; 3];
+    profile.tun.file_addresses(ipv6);
     Ok(profile)
 }
 fn merge(target: &mut Value, patch: &Value) {
@@ -153,6 +174,7 @@ fn configure(p: &mut Profile, opts: &Options) -> Result<()> {
         p.tun.enable = false;
         p.external_controller = None;
         p.external_controller_unix = None;
+        p.external_controller_pipe = None;
         p.dns.listen = None;
     }
     if let Some(port) = opts.dns_port {
@@ -163,10 +185,27 @@ fn configure(p: &mut Profile, opts: &Options) -> Result<()> {
         p.tun.enable &= opts.tun;
         p.allow_lan &= opts.lan;
     }
+    if opts.compat && p.tun.enable && matches!(p.tun.stack.as_str(), "mips" | "system" | "gvisor") {
+        control::log("warning", || {
+            "Seoto uses lwIP for this TUN stack request".into()
+        });
+        p.tun.stack = "lwip".into();
+    }
     if let Some(name) = &mut p.interface_name {
         *name = name.trim().to_string();
         #[cfg(windows)]
-        ensure!(name.is_empty(), "interface-name is unavailable on Windows");
+        if !name.is_empty() {
+            ensure!(
+                !name.contains('\0') && name.encode_utf16().count() <= 256,
+                "invalid interface-name"
+            );
+            if !opts.offline {
+                ensure!(
+                    meow_common::outbound_iface::interface_index(name)?.is_some(),
+                    "unknown interface-name"
+                );
+            }
+        }
         #[cfg(unix)]
         ensure!(
             !name.contains('\0') && name.len() < libc::IFNAMSIZ,
@@ -184,7 +223,7 @@ fn configure(p: &mut Profile, opts: &Options) -> Result<()> {
     }
     p.tun.fake_pool = p.dns.fake_pool()?;
     tun::validate(&p.tun)?;
-    ensure!(!p.tun.enable || !p.ipv6, "TUN currently supports IPv4 only");
+
     ensure!(
         !p.tun.enable || p.tun.dns_hijack.is_empty() || p.dns.enable,
         "DNS interception requires DNS"
@@ -219,7 +258,7 @@ fn settings(p: &Profile) -> Value {
     });
     json!({"mixed-port":p.mixed_port,"port":p.port,"socks-port":p.socks_port,"redir-port":0,"tproxy-port":0,"allow-lan":p.allow_lan,
     "bind-address":p.bind_address.as_deref().unwrap_or("*"),"mode":p.mode.as_deref().unwrap_or("rule").to_ascii_lowercase(),
-    "log-level":p.log_level.as_deref().unwrap_or("info"),"ipv6":p.ipv6,"tun":p.tun.public_view(),"unified-delay":p.unified_delay,
+    "log-level":p.log_level.as_deref().unwrap_or("info"),"ipv6":p.ipv6.unwrap_or(false),"tun":p.tun.public_view(),"unified-delay":p.unified_delay,
     "tcp-concurrent":p.tcp_concurrent,"interface-name":p.interface_name.as_deref().unwrap_or(""),"routing-mark":0,"authentication":authentication,"find-process-mode":p.find_process_mode,
     "lan-allowed-ips":p.lan_allowed_ips.as_ref().map_or_else(||json!(["0.0.0.0/0","::/0"]),|nets|json!(nets)),
     "lan-disallowed-ips":p.lan_disallowed_ips,"skip-auth-prefixes":p.skip_auth_prefixes,
@@ -254,8 +293,21 @@ struct State {
     engine: Arc<Engine>,
     settings: Value,
 }
+fn valid_pipe(path: &Path) -> bool {
+    let Some(name) = path.to_str().and_then(|s| s.strip_prefix(r"\\.\pipe\")) else {
+        return false;
+    };
+    !name.is_empty()
+        && name.len() <= 240
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+}
 type Endpoint = (Option<SocketAddr>, Option<PathBuf>, String);
 fn controllers(o: &Options, p: &Profile) -> Result<Endpoint> {
+    if o.isolated.is_some() {
+        return Ok((None, None, String::new()));
+    }
     let tcp = o
         .tcp
         .as_ref()
@@ -278,7 +330,23 @@ fn controllers(o: &Options, p: &Profile) -> Result<Endpoint> {
     if let Some(path) = &unix {
         ensure!(path.is_absolute(), "absolute Unix controller path required")
     }
-    Ok((tcp, unix, secret))
+    let pipe = o
+        .pipe
+        .clone()
+        .or_else(|| p.external_controller_pipe.clone())
+        .filter(|p| !p.as_os_str().is_empty());
+    if let Some(path) = &pipe {
+        ensure!(
+            cfg!(windows) && unix.is_none(),
+            "named pipe requires Windows without a Unix controller"
+        );
+        ensure!(valid_pipe(path), "invalid local controller pipe name");
+    }
+    ensure!(
+        cfg!(unix) || unix.is_none(),
+        "Unix controller is unavailable"
+    );
+    Ok((tcp, pipe.or(unix), secret))
 }
 // An identical static profile may be submitted repeatedly by a GUI. Include
 // geo databases in the identity, and always re-read dynamic providers.
@@ -1019,7 +1087,7 @@ impl Runtime {
             None => String::from_utf8(zstd::bulk::decompress(&d.source, MAX)?)?,
         };
         let snapshot = Snapshot::new(&self.root, &text);
-        let mut p = parse(&text)?;
+        let mut p = parse_for(&text, self.options.compat)?;
         apply(&mut p, &patch)?;
         configure(&mut p, &self.options)?;
         let source = if changed {
@@ -1198,7 +1266,7 @@ pub async fn run(opts: Options, secondary: Option<tokio::runtime::Handle>) -> Re
     )?;
     meow_common::set_home_dir(root.clone());
     let text = read(&file)?;
-    let mut p = parse(&text)?;
+    let mut p = parse_for(&text, opts.compat)?;
     let (nodes, groups) = (p.proxies.len(), p.proxy_groups.len());
     configure(&mut p, &opts)?;
     if !opts.offline {
@@ -1325,6 +1393,22 @@ pub async fn run(opts: Options, secondary: Option<tokio::runtime::Handle>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compatibility_defaults_preserve_explicit_values() {
+        for text in ["mode: rule", "tun: {enable: false}"] {
+            let profile = parse_for(text, true).unwrap();
+            assert_eq!(profile.ipv6, Some(true));
+            assert_eq!(profile.tun.stack, "mips");
+            assert!(profile.tun.auto_route);
+            assert_eq!(profile.tun.dns_hijack, ["0.0.0.0:53"]);
+        }
+        let p = parse_for("ipv6: false\nglobal-ua: custom\ntun: {auto-route: false, stack: mixed, dns-hijack: []}", true).unwrap();
+        assert_eq!(p.ipv6, Some(false));
+        assert_eq!(p.global_ua.as_deref(), Some("custom"));
+        assert!(!p.tun.auto_route && p.tun.dns_hijack.is_empty());
+        assert_eq!(p.tun.stack, "mixed");
+    }
 
     #[test]
     fn file_ipv6_and_disabled_tun_patches_keep_address_semantics() {
