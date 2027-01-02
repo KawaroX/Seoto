@@ -82,7 +82,7 @@ python3 scripts/bench.py --seoto target/compact/seoto --previous ./seoto-0.1.6 -
 
 ## 选择下载包
 
-到 [Releases](https://github.com/KawaroX/Seoto/releases) 下载对应的压缩包和 `SHA256SUMS`。GitHub 自动生成的 Source code 只包含源码。解压后进入对应目录，以下命令均在该目录运行。
+在 [Releases](https://github.com/KawaroX/Seoto/releases) 按系统和处理器架构选择压缩包。
 
 | 系统 | 文件名后缀 | 运行方式 |
 | --- | --- | --- |
@@ -92,28 +92,20 @@ python3 scripts/bench.py --seoto target/compact/seoto --previous ./seoto-0.1.6 -
 | Linux x86-64 | `linux-amd64.tar.gz` | 独立运行、Verge Alpha、TUN |
 | Linux ARM64 | `linux-arm64.tar.gz` | 独立运行、Verge Alpha、TUN |
 
-Linux 构建使用 Ubuntu 24.04，面向 glibc 2.39 或更新版本。Windows 包附带 Wintun 0.14.1 x64 和许可文件。请保留随包的 DLL，Seoto 会核对文件摘要。每个压缩包都包含安装工具、示例配置、可执行文件校验值和第三方声明。
+Linux 构建使用 Ubuntu 24.04，面向 glibc 2.39 或更新版本。Windows 包内置 Wintun 0.14.1 x64，解压时保留原目录结构即可。
 
-在 macOS 或 Linux 上，先把下载包的 SHA-256 与发布页的 `SHA256SUMS` 对照。以 Apple 芯片版本为例，在下载目录中执行以下命令。
-
-```fish
-shasum -a 256 seoto-v0.2.0-darwin-arm64.tar.gz
-```
-
-核对一致后解压并进入目录。
+以搭载 Apple 芯片的 Mac 为例，解压并进入目录。
 
 ```fish
 tar -xzf seoto-v0.2.0-darwin-arm64.tar.gz
 cd seoto-v0.2.0-darwin-arm64
-./seoto --version
 ```
 
 ## 独立运行与配置校验
 
-已经在使用 Clash Verge Rev 的用户，可以让 Seoto 读取本机生成的配置。第一条命令离线校验，第二条命令在前台启动独立的代理端口。Windows 将文件名换成 `seoto.exe`。
+Seoto 可以直接读取 Clash Verge Rev 在本机生成的配置，启动独立的代理端口。Windows 将文件名换成 `seoto.exe`。
 
 ```fish
-./seoto --verge -t
 ./seoto --verge --isolated 17890
 ```
 
@@ -130,18 +122,18 @@ curl --proxy socks5h://127.0.0.1:17890 --max-time 15 -o /dev/null -w '%{http_cod
 把配置放在 `config.yaml`，将配置使用的规则文件、`Country.mmdb`、`geosite.dat` 或 `geoip.dat` 放在对应位置。也可以用 `-d` 指定配置和数据库目录。Seoto 的 `-f` 接受本地文件路径。对于订阅链接，先由客户端生成完整配置。
 
 ```fish
-./seoto -t -f config.yaml
 ./seoto -f config.yaml
 ```
 
 Windows 解压后可以在同一个目录里运行以下命令。
 
 ```fish
-./seoto.exe -t -f config.yaml
 ./seoto.exe -f config.yaml
 ```
 
-如果希望按 mihomo 的默认值校验一份完整配置，包括 TUN 选项，请用以下命令。校验不会创建网卡或监听端口。
+### 离线配置校验（可选）
+
+`-t` 只解析配置，不创建网卡或监听端口。`./seoto --verge -t` 读取 Verge 生成的配置。自备配置可配合 `--mihomo-compat` 按 mihomo 的默认值解析 TUN 等选项。
 
 ```fish
 ./seoto --mihomo-compat -t -f config.yaml
@@ -151,10 +143,10 @@ Windows 解压后可以在同一个目录里运行以下命令。
 
 ## 在 Verge 中快速切换
 
-三个平台的安装工具只替换 **Alpha** 入口，保留稳定版 mihomo。适用于已安装稳定版和 Alpha 两个内核的 Clash Verge Rev。需要 Python 3。先核对压缩包的 SHA-256，再从解压目录执行命令。
+三个平台的安装工具只替换 **Alpha** 入口，保留稳定版 mihomo。适用于已安装稳定版和 Alpha 两个内核的 Clash Verge Rev。安装工具需要 Python 3，以下命令均在解压目录执行。
 
 1. 在 Verge 里切到稳定版 mihomo，确认可以联网，再退出 Verge。退出和重连时，依赖 TUN 的连接可能中断。
-2. 根据系统执行下方的预检和安装。示例针对**服务模式**。未使用服务模式时，安装和恢复命令都要去掉 `--service`。服务模式还需要通过 Verge 自带的安装器同步获准运行的内核副本。
+2. 按系统选择下方的安装命令。示例针对**服务模式**。未使用服务模式时，安装和恢复命令都要去掉 `--service`。服务模式还需要通过 Verge 自带的安装器同步获准运行的内核副本。
 3. 重新打开 Verge，在内核设置中选择 **Alpha**。界面仍可能显示 mihomo Alpha。请求本地控制器的 `/version` 时，`core` 应为 `seoto`，`version` 应为 `v0.2.0-seoto`。
 
 **恢复时先切回稳定版并退出 Verge**，再执行对应的恢复命令。安装工具会保留首次安装前的 Alpha 备份。如果工具提示备份、签名或当前入口与记录不符，请保留现有文件，先使用稳定版。服务安装器执行失败时，应用目录会尝试回退，服务副本仍需单独确认。
@@ -164,8 +156,7 @@ Windows 解压后可以在同一个目录里运行以下命令。
 标准安装路径为 `/Applications/Clash Verge.app`。在当前桌面账户下运行。需要授权时由系统提示，无需对脚本使用 sudo。
 
 ```fish
-python3 verge_install.py check --service
-and python3 verge_install.py install --service
+python3 verge_install.py install --service
 ```
 
 恢复原 Alpha 的命令如下。
@@ -178,10 +169,9 @@ python3 verge_install.py restore --service
 
 ### Windows x64
 
-服务模式要求 Verge 安装在 `Program Files` 下，服务安装器须通过 Windows 签名验证。在管理员终端中逐行执行，预检成功后再安装。
+服务模式要求 Verge 安装在 `Program Files` 下，服务安装器须通过 Windows 签名验证。在管理员终端中执行安装命令。
 
 ```fish
-python.exe -I verge_desktop.py check --service
 python.exe -I verge_desktop.py install --service
 ```
 
@@ -198,8 +188,7 @@ python.exe -I verge_desktop.py restore --service
 适用于系统软件包安装的 Verge。工具在 `/usr/bin`、`/usr/local/bin` 和 `/opt/clash-verge` 下查找两个内核。服务模式要求安装目录和服务安装器由 root 管理。只读 AppImage 请使用独立运行方式。
 
 ```fish
-sudo python3 -I verge_desktop.py check --service
-and sudo python3 -I verge_desktop.py install --service
+sudo python3 -I verge_desktop.py install --service
 ```
 
 恢复原 Alpha 的命令如下。
@@ -208,7 +197,7 @@ and sudo python3 -I verge_desktop.py install --service
 sudo python3 -I verge_desktop.py restore --service
 ```
 
-Windows 和 Linux 的备份位于内核目录中的 `.seoto-verge`。如自动定位失败，在每条命令末尾加上 `--dir` 和同时含有稳定版、Alpha 的目录绝对路径。两端的预检负责核对安装位置、备份和安装包，配置兼容性请另用 `--mihomo-compat -t -f` 检查。
+Windows 和 Linux 的备份位于内核目录中的 `.seoto-verge`。如自动定位失败，在每条命令末尾加上 `--dir` 和同时含有稳定版、Alpha 的目录绝对路径。
 
 ## 兼容范围
 
@@ -223,7 +212,7 @@ Windows 和 Linux 的备份位于内核目录中的 `.seoto-verge`。如自动�
 
 ### 从 mihomo 迁移时需要注意
 
-- Seoto 实现了部分 mihomo 命令行和 API 约定。以 `mihomo`、`verge-mihomo`、`verge-mihomo-alpha` 或对应的 `.exe` 文件名启动时自动使用兼容模式，也可以显式传入 `--mihomo-compat` 或 `--compatibility`。非隔离运行时，该模式采用配置里的 LAN 和 TUN 设置。首次检查推荐用 `--verge -t`。
+- Seoto 实现了部分 mihomo 命令行和 API 约定。以 `mihomo`、`verge-mihomo`、`verge-mihomo-alpha` 或对应的 `.exe` 文件名启动时自动使用兼容模式，也可以显式传入 `--mihomo-compat` 或 `--compatibility`。非隔离运行时，该模式采用配置里的 LAN 和 TUN 设置。
 - VLESS XHTTP 支持 HTTP/1.1、HTTP/2、HTTP/3。`stream-up` 和 `packet-up` 可在 `xhttp-opts.download-settings` 中单独配置下行服务器、路径、TLS、ALPN 和连接复用。`stream-one` 共用一条流，不能指定独立下行。详见[下行配置解析](src/outbound/vless/download.rs)和[传输互通测试](scripts/transport_check.py)。
 - [WireGuard](src/outbound/wireguard.rs) 支持单对端、IPv4 / IPv6、TCP / UDP、`reserved` 和远端 DNS。多对端 `peers` 和 AmneziaWG 尚未接入。[SSH](src/outbound/ssh.rs) 支持 TCP 转发、密码或内联私钥认证。使用 `host-key` 固定主机公钥，未指定时会核对运行账户的 `known_hosts`。服务账户与桌面账户可能使用不同的文件。
 - 独立运行时，开放局域网需配置和 `--allow-lan`，开启 TUN 需配置、`--tun` 及系统权限。不要同时运行两个接管默认路由的 TUN。使用 `auto-route` 时请启用 `auto-detect-interface`。Linux 需要可用的 `/dev/net/tun` 和网络管理权限。
