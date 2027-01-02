@@ -6,7 +6,9 @@ Seoto is a lightweight proxy core written in Rust. It can replace mihomo for com
 
 When you use Clash Verge Rev, the app still manages subscriptions, merges profiles and runs your scripts. Seoto reads the resulting configuration and forwards traffic in a single process. You can keep the bundled stable version of mihomo available for rollback.
 
-[Downloads](#downloads) · [Replace the mihomo Alpha core in Clash Verge Rev with Seoto](#clash-verge-rev) · [Core comparison](#core-comparison) · [Compatibility](#compatibility) · [Build from source](#build-from-source)
+**New in v0.2.1** — Install Seoto as the Alpha core in Clash Verge Rev or restore the previous core with a single command on macOS, Windows or Linux.
+
+[Downloads](https://github.com/KawaroX/Seoto/releases/latest) · [Replace the mihomo Alpha core in Clash Verge Rev with Seoto](#clash-verge-rev) · [Core comparison](#core-comparison) · [Compatibility](#compatibility) · [Build from source](#build-from-source)
 
 ## Core comparison
 
@@ -74,7 +76,7 @@ python3 scripts/bench.py --seoto target/compact/seoto --previous ./seoto-0.1.6 -
 | mihomo compatibility | `--mihomo-compat` or executable name | Native | `--compatibility` | `--mihomo-compat` with Unix controller support |
 | Clash Verge Rev | Alpha installation and rollback on all three platforms | Bundled | The project recommends its compatibility branch | Accepts launch flags. Filename detection requires `mihomo-bundle` |
 
-The table covers the versions above. Support depends on build options and configuration. We reviewed the features individually and did not test every combination.
+The feature table covers Seoto 0.2.1 and the three other versions listed in the performance table. Support depends on build options and configuration. We reviewed the features individually and did not test every combination.
 
 - mihomo’s [XHTTP transport](https://github.com/MetaCubeX/mihomo/blob/v1.19.36/transport/xhttp/client.go), [TUN stacks](https://wiki.metacubex.one/config/inbound/tun/) and [controller configuration](https://wiki.metacubex.one/config/general/).
 - clash-rs [XHTTP options](https://docs.oxi-proxy.dev/clash/en/config/types/), [TUN](https://docs.oxi-proxy.dev/clash/en/config/tun/) and [GUI integration](https://docs.oxi-proxy.dev/clash/en/quick-start/gui/).
@@ -82,7 +84,7 @@ The table covers the versions above. Support depends on build options and config
 
 ## Downloads
 
-Choose the [release archive](https://github.com/KawaroX/Seoto/releases/latest) for your OS and CPU. Each build runs standalone or as the Alpha core in Clash Verge Rev.
+Choose the [release archive](https://github.com/KawaroX/Seoto/releases) for your OS and CPU. Each build runs standalone or as the Alpha core in Clash Verge Rev.
 
 | Platform | Archive suffix | TUN device |
 | --- | --- | --- |
@@ -97,8 +99,8 @@ Linux builds target glibc 2.39 or newer and use Ubuntu 24.04. The Windows archiv
 On a Mac with Apple silicon, extract the archive and enter its directory.
 
 ```fish
-tar -xzf seoto-v0.2.0-darwin-arm64.tar.gz
-cd seoto-v0.2.0-darwin-arm64
+tar -xzf seoto-v0.2.1-darwin-arm64.tar.gz
+cd seoto-v0.2.1-darwin-arm64
 ```
 
 ## Run standalone
@@ -151,61 +153,84 @@ The [example profile](example.yaml) contains only direct and reject rules. It us
 <details>
 <summary><h2>Replace the mihomo Alpha core in Clash Verge Rev with Seoto</h2></summary>
 
-This changes only the **Alpha** entry. The bundled stable mihomo core remains available. You need a Clash Verge Rev installation with both stable and Alpha cores and Python 3. Run the commands from the extracted Seoto directory.
+Seoto 0.2.1 can install itself into the **Alpha** slot and restore the original core. It leaves stable mihomo in place. The built-in commands require no Python installation and use the same backups as the Python tools.
 
-1. Select stable mihomo in Clash Verge Rev and quit the app. Connections that rely on TUN may drop until you reconnect.
-2. Run the installation command for your OS. The examples use **service mode**, where the official Clash Verge Rev installer also updates the separate core copy used by the service. If service mode is off, omit `--service` when installing and restoring.
-3. Reopen Clash Verge Rev and choose **Alpha** in the core settings. The app may still label it “mihomo Alpha”. The local controller’s `/version` response identifies Seoto with `"core": "seoto"` and `"version": "v0.2.0-seoto"`.
+1. In Clash Verge Rev, select stable mihomo and quit the app. TUN connections may drop until you reopen it.
+2. From the extracted Seoto folder, run **one** command below for your OS and the action you want. The examples use **service mode**. If you run without the service, omit `--service` for both installation and restoration.
+3. Reopen Clash Verge Rev and select **Alpha**. The menu may still show “mihomo Alpha”. After restoration, that entry runs the original core again.
 
-To restore the previous Alpha core, switch back to stable mihomo and quit Clash Verge Rev first. Then run the restore command for your OS. The installer keeps the original backup across updates. If the backup, signature or current Alpha file no longer matches the record, keep the files in place and use stable mihomo. If the service installer fails, Seoto attempts to roll back the application files. The service may still have a separate copy.
+Both bundled cores must be present. The first install saves the original Alpha. Subsequent updates keep that backup. Service mode also updates the service’s approved copy through the official Clash Verge Rev installer. The OS may ask for administrator credentials. The commands do not change system security settings.
 
 ### macOS
 
-The installer expects `/Applications/Clash Verge.app`. Use your desktop account without sudo. macOS may prompt for authorization.
+Use your desktop account **without sudo**. Service mode expects `/Applications/Clash Verge.app`.
+
+**Install Seoto**
 
 ```fish
-python3 verge_install.py install --service
+./seoto verge install --service
 ```
 
-To restore the previous Alpha core, run the following command.
+**Restore the original Alpha core**
 
 ```fish
-python3 verge_install.py restore --service
+./seoto verge restore --service
 ```
 
-Backups live in `~/Library/Application Support/Seoto/Verge/`. The installer reads the generated profile offline and checks the official installer’s signature in service mode. Seoto’s macOS builds are not notarized by Apple. If macOS blocks the downloaded build, leave system protections in place and build from source.
+The backup is in `~/Library/Application Support/Seoto/Verge/`. The installer reads the generated profile offline. In service mode, it also verifies the official helper’s signature. Apple has not notarized the macOS builds. If macOS blocks the download, keep stable mihomo selected and leave system protections enabled.
 
 ### Windows x64
 
-Service mode requires Clash Verge Rev under `Program Files` and a valid Windows signature on its service installer. Run the command in an administrator terminal.
+Open an administrator terminal in the extracted folder. Service mode requires a `Program Files` installation of Clash Verge Rev and a valid signature on its service installer.
+
+**Install Seoto**
 
 ```fish
-python.exe -I verge_desktop.py install --service
+./seoto.exe verge install --service
 ```
 
-To restore the previous Alpha core, run the following command.
+**Restore the original Alpha core**
 
 ```fish
-python.exe -I verge_desktop.py restore --service
+./seoto.exe verge restore --service
 ```
 
-The installer places a versioned Wintun DLL in `Program Files\Seoto` for service mode or next to Alpha otherwise. On restore it removes only its own unchanged copy. The DLL bundled with Clash Verge Rev stays in place.
+Seoto places its versioned Wintun DLL in `Program Files\Seoto` in service mode or next to Alpha otherwise. Restoration removes only the copy Seoto created, provided it has not changed. The DLL bundled with Clash Verge Rev stays in place.
 
 ### Linux
 
-Use a system package installation of Clash Verge Rev. The installer looks in `/usr/bin`, `/usr/local/bin` and `/opt/clash-verge`. Service mode requires a root-owned installation directory and service installer. For a read-only AppImage, run Seoto standalone.
+These commands target system packages. Seoto looks for both cores in `/usr/bin`, `/usr/local/bin` and `/opt/clash-verge`. Service mode requires a root-owned installation directory and helper. With a read-only AppImage, use standalone mode.
+
+**Install Seoto**
 
 ```fish
-sudo python3 -I verge_desktop.py install --service
+sudo ./seoto verge install --service
 ```
 
-To restore the previous Alpha core, run the following command.
+**Restore the original Alpha core**
 
 ```fish
-sudo python3 -I verge_desktop.py restore --service
+sudo ./seoto verge restore --service
 ```
 
-On Windows and Linux, backups live in `.seoto-verge` inside the core directory. If detection fails, append `--dir` followed by the absolute path of the directory containing both bundled cores.
+On Windows and Linux, the backup lives in `.seoto-verge` inside the core directory. If auto-detection fails, append `--dir` followed by the absolute path to the directory containing both cores.
+
+### If installation stops
+
+Seoto refuses to overwrite an unexpected replacement or a damaged backup. If service approval fails, Seoto attempts to restore the previous files. The service keeps a separate copy. Use stable mihomo while resolving a service error.
+
+<details>
+<summary>Python 3 fallback for existing installations</summary>
+
+The original scripts are included in each archive. Use the same service mode as before. Select stable mihomo and quit Clash Verge Rev before running either command.
+
+| Platform | Install Seoto | Restore Alpha |
+| --- | --- | --- |
+| macOS | `python3 verge_install.py install --service` | `python3 verge_install.py restore --service` |
+| Windows x64 | `python.exe -I verge_desktop.py install --service` | `python.exe -I verge_desktop.py restore --service` |
+| Linux | `sudo python3 -I verge_desktop.py install --service` | `sudo python3 -I verge_desktop.py restore --service` |
+
+</details>
 
 </details>
 
@@ -223,19 +248,20 @@ On Windows and Linux, backups live in `.seoto-verge` inside the core directory. 
 ### Migrating from mihomo
 
 - **Compatibility mode.** Seoto implements a subset of the mihomo CLI and controller API. It enables compatibility mode when launched as `mihomo`, `verge-mihomo`, `verge-mihomo-alpha` or the corresponding `.exe` name. You can also pass `--mihomo-compat` or `--compatibility`. Outside isolated mode, these options honor the profile’s LAN and TUN settings.
-- **VLESS XHTTP.** HTTP/1.1, HTTP/2 and HTTP/3 are supported. In `stream-up` and `packet-up` modes, `xhttp-opts.download-settings` can specify a separate downstream server, path, TLS settings, ALPN and connection reuse policy. In `stream-one` mode both directions share one stream. See the [downstream parser](src/outbound/vless/download.rs) and [interoperability tests](scripts/transport_check.py).
+- **VLESS XHTTP.** HTTP/1.1, HTTP/2 and HTTP/3 are supported. In `stream-up` and `packet-up` modes, `xhttp-opts.download-settings` can specify a separate downstream server, path, TLS settings, ALPN and connection reuse policy. In `stream-one` mode both directions share one stream. See the [downstream parser](src/outbound/vless/download.rs) and [interoperability tests](tests/integration/transport_check.py).
 - **WireGuard and SSH.** [WireGuard](src/outbound/wireguard.rs) supports one peer, IPv4 and IPv6, TCP and UDP, `reserved` and remote DNS. Multi-peer `peers` and AmneziaWG are unsupported. [SSH](src/outbound/ssh.rs) supports TCP forwarding with a password or an inline private key. Pin the server’s public key with `host-key` or use the running account’s `known_hosts`. A service account may use a different file from your desktop account.
 - **LAN and TUN.** In standalone mode, LAN access requires both the profile setting and `--allow-lan`. TUN requires the profile setting, `--tun` and OS permissions. Only one TUN should manage the default route at a time. Enable `auto-detect-interface` with `auto-route`. Linux requires `/dev/net/tun` and permission to manage networking.
 - **Routing limits.** Seoto uses lwIP. Compatibility mode accepts `system`, `gvisor` and `mips` as stack names, logs a warning and uses lwIP when TUN starts. The `strict-route` setting adds no firewall rules. Deployments that require a specific stack or leak prevention need separate safeguards.
 - **Local control.** The TCP controller requires a loopback address and a nonempty `secret`. Unix sockets use absolute paths. Windows supports `-ext-ctl-pipe` and the pipe access controls supplied by the Clash Verge Rev service. Seoto stores its state separately from mihomo in files prefixed with `.seoto-`.
-- **API coverage.** In the [controller comparison](scripts/mihomo_check.py), routing decisions, hit counts and response statuses matched mihomo 1.19.36 in five rule toggling cases. For the tested profile, `/configs` includes `tun.inet6-address` and the five previously differing defaults now match. The comparison covers only the tested fields and profile. Manage restarts and upgrades externally. The endpoints `/restart`, `/upgrade` and `/upgrade/ui` return 501.
+- **API coverage.** In the [controller comparison](tests/integration/mihomo_check.py), routing decisions, hit counts and response statuses matched mihomo 1.19.36 in five rule toggling cases. For the tested profile, `/configs` includes `tun.inet6-address` and the five previously differing defaults now match. The comparison covers only the tested fields and profile. Manage restarts and upgrades externally. The endpoints `/restart`, `/upgrade` and `/upgrade/ui` return 501.
 - **Reporting issues.** Include the OS, architecture, version and a minimal example. Remove subscription URLs, passwords, UUIDs, server addresses and controller secrets before posting.
 
 ### Platform tests
 
-The [v0.2.0 native builds](https://github.com/KawaroX/Seoto/actions/runs/53253694991) covered all five download targets. A [second run](https://github.com/KawaroX/Seoto/actions/runs/53255170023) used those same binaries to exercise the following paths.
+The [v0.2.1 native builds](https://github.com/KawaroX/Seoto/actions/runs/53259729941) covered all five downloads. A [second run](https://github.com/KawaroX/Seoto/actions/runs/53261530826) used the same binaries with synthetic profiles. The tests covered the following operations.
 
-- Install Alpha in a temporary application directory, detect compatibility mode by filename, parse the profile and restore the original file while preserving stable mihomo.
+- Install Seoto in a temporary Alpha slot with Python absent from the command search path, update it and restore the original. Check that stable mihomo stays unchanged and that the Python fallback can read and restore the same backup.
+- Reject damaged packages and unexpected changes to Alpha. On Linux, simulate service approval and refusal during both installation and restoration.
 - Connect through macOS and Linux Unix sockets or a Windows named pipe, then disable and re-enable TUN at runtime.
 - Transfer TCP, UDP and DNS traffic over IPv4 and IPv6 through native TUN devices. Check data integrity and recover the original domain from a Fake-IP address.
 
@@ -253,16 +279,16 @@ The repository pins the Rust toolchain and dependencies in `Cargo.lock`. Install
 cargo build --locked --profile compact
 ./target/compact/seoto --version
 ./target/compact/seoto -t -f example.yaml
-python3 scripts/smoke.py --seoto target/compact/seoto
+python3 tests/integration/smoke.py --seoto target/compact/seoto
 ```
 
 The loopback tests use temporary ports and synthetic profiles to cover TCP, UDP, proxy authentication, Fake-IP and routing. Additional tests on macOS include the controller and installer checks below.
 
 ```fish
 cargo test --locked
-python3 scripts/controller_check.py --seoto target/compact/seoto
-python3 scripts/mihomo_check.py --seoto target/compact/seoto
-python3 -m unittest discover -s scripts -p test_verge_install.py
+python3 tests/integration/controller_check.py --seoto target/compact/seoto
+python3 tests/integration/mihomo_check.py --seoto target/compact/seoto
+python3 -m unittest discover -s tests/integration -p 'test_verge_*.py'
 ```
 
 ## Third-party code
