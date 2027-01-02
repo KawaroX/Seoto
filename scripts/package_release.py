@@ -80,7 +80,9 @@ def archive(out, version, target, exe, notices):
     if target.startswith("darwin") and sys.platform == "darwin":
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(exe)], check=True)
     files = {binary: data, "example.yaml": (ROOT / "example.yaml").read_bytes(),
-             "README.md": (ROOT / "README.md").read_bytes(), "THIRD_PARTY_NOTICES.txt": notices,
+             "README.md": (ROOT / "README.md").read_bytes(),
+             "README.zh-CN.md": (ROOT / "README.zh-CN.md").read_bytes(),
+             "THIRD_PARTY_NOTICES.txt": notices,
              "seoto.sha256": f"{sha(data)}  {binary}\n".encode()}
     if target.startswith("darwin"):
         files["verge_install.py"] = (ROOT / "scripts/verge_install.py").read_bytes()
