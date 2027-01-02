@@ -84,6 +84,13 @@ def archive(out, version, target, exe, notices):
              "seoto.sha256": f"{sha(data)}  {binary}\n".encode()}
     if target.startswith("darwin"):
         files["verge_install.py"] = (ROOT / "scripts/verge_install.py").read_bytes()
+    if windows:
+        from wintun import DRIVER
+        driver = exe.with_name("wintun.dll").read_bytes()
+        if sha(driver) != DRIVER:
+            raise ValueError("unverified Wintun driver")
+        files["wintun.dll"] = driver
+        files["WINTUN-LICENSE.txt"] = exe.with_name("WINTUN-LICENSE.txt").read_bytes()
     base = f"seoto-v{version}-{target}"
     path = out / (base + (".zip" if windows else ".tar.gz"))
     for name, payload in files.items():

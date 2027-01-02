@@ -1,4 +1,4 @@
-//! Optional IPv4 utun ingress. Validation never opens a device or changes routes.
+//! Desktop TUN ingress. Validation never opens a device or changes routes.
 //! The compatibility spelling `mixed` uses lwIP for both TCP and UDP.
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -10,7 +10,6 @@ use tokio::sync::oneshot;
 // The stack already handed us an owned packet. Avoid an IP-to-string
 // conversion, copy, task spawn and semaphore round trip for local answers.
 // Upstream traffic and blocking answer hooks still have the existing limit.
-#[cfg(any(target_os = "macos", test))]
 fn hijack_udp_dns(
     engine: &crate::Engine,
     packet: Vec<u8>,
@@ -47,18 +46,14 @@ fn hijack_udp_dns(
     }
 }
 
-#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicU32, Ordering};
 
 // A manual-route predecessor still owns a kernel peer host route. Ignore
 // only this live device in the preflight that stages automatic routing.
-#[cfg(target_os = "macos")]
 static ACTIVE_INDEX: AtomicU32 = AtomicU32::new(0);
 
-#[cfg(target_os = "macos")]
 struct DeviceRegistration;
 
-#[cfg(target_os = "macos")]
 impl Drop for DeviceRegistration {
     fn drop(&mut self) {
         ACTIVE_INDEX.store(0, Ordering::Release);
@@ -71,7 +66,9 @@ mod network;
 #[cfg(target_os = "macos")]
 mod receive;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(not(target_os = "macos"))]
+mod desktop;
+mod ipv6;
 mod routes;
 
 const UTUN_PREFIX: u8 = 30;
@@ -283,7 +280,7 @@ impl Config {
 
 struct Hijack {
     tcp: Option<bool>,
-    address: Option<Ipv4Addr>,
+    address: Option<std::net::IpAddr>,
 }
 
 impl Hijack {
@@ -299,9 +296,12 @@ impl Hijack {
             .context("tun.dns-hijack requires port 53")?;
         let address = match host {
             "any" | "0.0.0.0" => None,
+            _ if host.starts_with('[') && host.ends_with(']') => {
+                Some(std::net::IpAddr::V6(host[1..host.len() - 1].parse()?))
+            }
             _ => Some(
                 host.parse()
-                    .context("tun.dns-hijack requires any or an IPv4 address")?,
+                    .context("tun.dns-hijack requires any or an IP address")?,
             ),
         };
         Ok(Self { tcp, address })
@@ -309,12 +309,25 @@ impl Hijack {
 
     fn covers(&self, tcp: bool, dst: SocketAddr) -> bool {
         dst.port() == 53
-            && dst.is_ipv4()
             && self.tcp.is_none_or(|t| t == tcp)
-            && self.address.is_none_or(|a| dst.ip() == a)
+            && self.address.is_none_or(|a| {
+                dst.ip() == a || (a.is_unspecified() && a.is_ipv6() == dst.is_ipv6())
+            })
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn device_name(name: &str) -> bool {
+    let max = if cfg!(windows) { 128 } else { 15 };
+    !name.is_empty()
+        && name.len() <= max
+        && !matches!(name, "." | "..")
+        && name.chars().all(|c| {
+            c.is_alphanumeric() || matches!(c, '-' | '_' | '.') || cfg!(windows) && c == ' '
+        })
+}
+
+#[cfg(target_os = "macos")]
 fn device_name(name: &str) -> bool {
     name.strip_prefix("utun").is_some_and(|id| {
         id.parse::<u32>()
@@ -332,7 +345,6 @@ pub fn validate(config: &Config) -> Result<()> {
     if !config.enable {
         return Ok(());
     }
-    ensure!(cfg!(target_os = "macos"), "TUN requires macOS");
     config.endpoint()?;
     ensure!(
         config.extra.is_empty(),
@@ -340,17 +352,15 @@ pub fn validate(config: &Config) -> Result<()> {
     );
     ensure!(
         config.device.is_empty() || device_name(&config.device),
-        "tun.device must be utun followed by a number"
+        "invalid TUN device name for this operating system"
     );
     ensure!(config.mtu >= 1280, "tun.mtu must be at least 1280");
     ensure!(
         matches!(config.stack.as_str(), "mixed" | "lwip"),
         "only tun.stack mixed and lwip are supported"
     );
-    ensure!(
-        config.inet6_address.is_none(),
-        "IPv6 addresses require IPv6 TUN support"
-    );
+    ipv6::address(config)?;
+    ipv6::plan(config)?;
     ensure!(
         config.dns_mode.is_empty(),
         "configure DNS interception using tun.dns-hijack"
@@ -362,7 +372,6 @@ pub fn validate(config: &Config) -> Result<()> {
     for entry in &config.dns_hijack {
         Hijack::parse(entry)?;
     }
-    #[cfg(target_os = "macos")]
     routes::plan(
         &config.route_address,
         &config.route_exclude_address,
@@ -375,7 +384,6 @@ pub fn validate(config: &Config) -> Result<()> {
 /// appear are subject to the same IP_BOUND_IF policy as subsequent dials.
 pub fn prepare(config: &Config) -> Result<Option<meow_common::OutboundIfaceGuard>> {
     validate(config)?;
-    #[cfg(target_os = "macos")]
     if config.enable && config.auto_route {
         let physical = routes::physical(ACTIVE_INDEX.load(Ordering::Acquire), config.fake_pool)?;
         let guard = meow_common::install_outbound_interface(&physical.name)
@@ -414,8 +422,15 @@ fn wants_system_dns(config: &Config, rules: &[Hijack]) -> bool {
 // The /30 local endpoint, peer and network/broadcast addresses cannot be
 // proxied safely. Port 53 interception takes precedence for the utun peer.
 fn admissible_on(dst: SocketAddr, dns: bool, local: Ipv4Addr) -> bool {
-    let std::net::IpAddr::V4(ip) = dst.ip() else {
-        return false;
+    let ip = match dst.ip() {
+        std::net::IpAddr::V4(ip) => ip,
+        std::net::IpAddr::V6(ip) => {
+            return !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_unicast_link_local()
+                && ip.to_ipv4_mapped().is_none();
+        }
     };
     !ip.is_loopback()
         && !ip.is_unspecified()
@@ -424,7 +439,6 @@ fn admissible_on(dst: SocketAddr, dns: bool, local: Ipv4Addr) -> bool {
         && (dns || u32::from(ip) & !3 != u32::from(local) & !3)
 }
 
-#[cfg(target_os = "macos")]
 async fn wait_previous(mut prior: tokio::sync::watch::Receiver<bool>) -> Result<()> {
     // Never consume or clear the shared barrier on cancellation or timeout.
     // A lost sender without an acknowledged teardown is not safe to reuse.
@@ -438,7 +452,6 @@ async fn wait_previous(mut prior: tokio::sync::watch::Receiver<bool>) -> Result<
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 async fn serve(
     config: Config,
     runtime: Arc<crate::runtime::Runtime>,
@@ -446,7 +459,9 @@ async fn serve(
     activate: oneshot::Receiver<()>,
 ) -> Result<()> {
     use futures::StreamExt;
+    #[cfg(target_os = "macos")]
     use std::os::fd::AsRawFd;
+    #[cfg(target_os = "macos")]
     use tokio::io::{Interest, unix::AsyncFd};
     use tokio::sync::{Mutex, watch};
 
@@ -475,22 +490,30 @@ async fn serve(
         .iter()
         .map(|s| Hijack::parse(s))
         .collect::<Result<Vec<_>>>()?;
-    // tun-rs only creates new utun instances. Disable its extra route
-    // management so only the owned routes below can affect global routing.
+    let local6 = ipv6::address(&config)?;
     let mut builder = tun_rs::DeviceBuilder::new()
-        .associate_route(false)
-        .packet_information(false)
         .mtu(config.mtu)
-        .ipv4(local, UTUN_PREFIX, Some(peer))
+        .ipv4(
+            local,
+            UTUN_PREFIX,
+            cfg!(target_os = "macos").then_some(peer),
+        )
         .enable(true);
-    if !config.device.is_empty() {
-        builder = builder.name(&config.device);
+    if let Some(net) = local6 {
+        builder = builder.ipv6(net.addr(), net.prefix_len());
     }
-    // Register the nonblocking descriptor once for both the regular tun-rs
-    // I/O and Darwin's batched read. WouldBlock must clear the same readiness
-    // bit, even if the previous read used a different path.
-    let device = builder.build_sync().context("cannot create macOS utun")?;
-    device.set_nonblocking(true)?;
+    #[cfg(target_os = "macos")]
+    let device = {
+        builder = builder.associate_route(false).packet_information(false);
+        if !config.device.is_empty() {
+            builder = builder.name(&config.device);
+        }
+        let device = builder.build_sync().context("cannot create macOS utun")?;
+        device.set_nonblocking(true)?;
+        device
+    };
+    #[cfg(not(target_os = "macos"))]
+    let device = desktop::create(builder, &config.device)?;
     let name = device.name()?;
     ensure!(
         device_name(&name) && (config.device.is_empty() || config.device == name),
@@ -504,6 +527,7 @@ async fn serve(
     ensure!(index != 0, "utun has no interface index");
     // SAFETY: SyncDevice owns the nonblocking descriptor. It stays open and
     // unchanged until AsyncFd removes its registration.
+    #[cfg(target_os = "macos")]
     let device = unsafe { AsyncFd::register(device) }.map_err(|e| e.into_parts().1)?;
     ACTIVE_INDEX.store(index, Ordering::Release);
     let _registration = DeviceRegistration;
@@ -527,11 +551,25 @@ async fn serve(
     } else {
         None
     };
+    let owned6 = if config.auto_route {
+        Some(ipv6::Owned::install(index, &config)?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
     let mut monitor = config.auto_route.then(network::Monitor::new).transpose()?;
-    if let Some(m) = &mut monitor {
-        if wants_system_dns(&config, &hijack) {
+    #[cfg(not(target_os = "macos"))]
+    let monitor = config
+        .auto_route
+        .then(route_manager::AsyncRouteListener::new)
+        .transpose()?;
+    if wants_system_dns(&config, &hijack) {
+        #[cfg(target_os = "macos")]
+        if let Some(m) = &mut monitor {
             m.publish_dns()?;
         }
+        #[cfg(not(target_os = "macos"))]
+        desktop::publish_dns(&device, peer)?;
     }
     let mut link = owned.as_ref().map(|r| r.verify()).transpose()?;
     if let (Some(guard), Some(current)) = (&binding, &link) {
@@ -552,6 +590,7 @@ async fn serve(
 
     // Independent directions let lwIP keep draining egress even while the
     // bounded ingress queue or a write to utun applies backpressure.
+    #[cfg(target_os = "macos")]
     let ingress = async {
         let mut reader = receive::Reader::new(config.recvmsgx);
         let mtu = usize::from(config.mtu);
@@ -573,22 +612,44 @@ async fn serve(
             }
         }
     };
+    #[cfg(not(target_os = "macos"))]
+    let ingress = async {
+        loop {
+            let n = match device.recv(input.buffer()).await {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(anyhow::Error::from(e).context("reading TUN")),
+                Ok(n) => n,
+            };
+            ensure!(n > 0, "TUN closed");
+            input.submit(n).await?;
+        }
+    };
     let egress = async {
         while let Some(bytes) = output.recv().await {
-            ensure!(
-                device
-                    .async_io(Interest::WRITABLE, |dev| dev.send(&bytes))
-                    .await?
-                    == bytes.len(),
-                "short utun packet write"
-            );
+            #[cfg(target_os = "macos")]
+            let n = device
+                .async_io(Interest::WRITABLE, |dev| dev.send(&bytes))
+                .await?;
+            #[cfg(not(target_os = "macos"))]
+            let n = device.send(&bytes).await?;
+            ensure!(n == bytes.len(), "short TUN packet write");
         }
         bail!("lwIP stopped")
     };
     let dispatch = async {
         // Keep the notification future alive across packet arrivals: dropping
         // the debounce sleep on every packet could lose the only link event.
-        let changed = network::changed_network();
+        #[cfg(target_os = "macos")]
+        let changed = futures::stream::repeat_with(|| async {
+            network::changed_network().await;
+            Ok::<_, anyhow::Error>(())
+        })
+        .then(|f| f);
+        #[cfg(not(target_os = "macos"))]
+        let changed = futures::stream::unfold(monitor, |mut monitor| async move {
+            let result = desktop::changed_network(&mut monitor).await;
+            Some((result, monitor))
+        });
         tokio::pin!(changed);
         loop {
             tokio::select! {
@@ -597,7 +658,7 @@ async fn serve(
                         break Err(anyhow::anyhow!("lwIP TCP listener closed"));
                     };
                     let dns = hijack.iter().any(|h| h.covers(true, dst));
-                    if !admissible_on(dst, dns, local) { continue; }
+                    if !admissible_on(dst, dns, local) || !ipv6::accept(local6, dst.ip(), dns) { continue; }
                     let engine = runtime.current();
                     tasks.spawn(async move {
                         let _ = crate::inbound::transparent(engine, stream, src, dst, dns).await;
@@ -606,7 +667,7 @@ async fn serve(
                 item = datagrams.recv_from() => {
                     let (data, src, dst) = item?;
                     let dns = hijack.iter().any(|h| h.covers(false, dst));
-                    if !admissible_on(dst, dns, local) { continue; }
+                    if !admissible_on(dst, dns, local) || !ipv6::accept(local6, dst.ip(), dns) { continue; }
                     if dns {
                         let tx = sender.clone();
                         hijack_udp_dns(&runtime.current(), data, move |answer| {
@@ -617,10 +678,12 @@ async fn serve(
                             || crate::udp::Reply::Tun(sender.clone(), dst));
                     }
                 }
-                _ = &mut changed, if config.auto_route => {
-                    changed.set(network::changed_network());
-                    if let (Some(routes), Some(m)) = (&owned, &mut monitor) {
-                        m.check_dns()?;
+                event = changed.next(), if config.auto_route => {
+                    event.context("route listener closed")??;
+                    if let Some(routes) = &owned {
+                        #[cfg(target_os="macos")]
+                        if let Some(m) = &mut monitor { m.check_dns()?; }
+                        if let Some(v6) = &owned6 { v6.verify()?; }
                         let Some(next) = routes.changed_uplink()? else {
                             // During a link drop keep the previous binding and
                             // await the next notification, never dial unbound.
@@ -654,16 +717,6 @@ async fn serve(
         result = egress => result,
         result = dispatch => result,
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn serve(
-    _config: Config,
-    _runtime: Arc<crate::runtime::Runtime>,
-    _ready: &mut Option<oneshot::Sender<Result<()>>>,
-    _activate: oneshot::Receiver<()>,
-) -> Result<()> {
-    bail!("TUN requires macOS")
 }
 
 #[cfg(test)]

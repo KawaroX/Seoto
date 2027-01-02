@@ -44,8 +44,13 @@ jobs:
         run: |
           set -euo pipefail
           rustc -Vv
-          cargo build --locked --profile compact
-          core=target/compact/seoto
+          if [[ "$GITHUB_REF_NAME" = development/* ]]; then
+            cargo build --locked
+            core=target/debug/seoto
+          else
+            cargo build --locked --profile compact
+            core=target/compact/seoto
+          fi
           if [[ "${{ runner.os }}" = Windows ]]; then core+=.exe; fi
           if [[ "${{ runner.os }}" = macOS ]]; then
             # Intel linkers can produce unsigned code. The Verge helper
@@ -58,14 +63,40 @@ jobs:
           "$core" --version
           "$core" -t -f example.yaml
           echo "SEOTO_CORE=$core" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: seoto-${{ matrix.target }}
-          path: |
-            target/compact/seoto
-            target/compact/seoto.exe
-          if-no-files-found: error
-          retention-days: 7
       - name: Test the exact artifact without a subscription
         shell: bash
         run: python3 scripts/smoke.py --seoto "$SEOTO_CORE"
+      - name: Verify Wintun redistributable
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python3 scripts/wintun.py "$(dirname "$SEOTO_CORE")"
+      - name: Native TUN and controller lifecycle (Linux namespace)
+        if: runner.os == 'Linux'
+        run: |
+          sudo unshare --net -- sh -eu -c '
+            ip link set lo up
+            ip link add eth0 type dummy
+            ip address add 10.77.0.2/24 dev eth0
+            ip link set eth0 up
+            ip route add default via 10.77.0.1
+            python3 -B scripts/native_tun.py "$1"
+          ' launcher "$SEOTO_CORE"
+      - name: Native TUN and controller lifecycle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python -B scripts/native_tun.py $env:SEOTO_CORE
+      - name: Stage tested binaries
+        shell: bash
+        run: |
+          mkdir -p target/verified
+          cp "$SEOTO_CORE" target/verified/
+          if [[ "$RUNNER_OS" = Windows ]]; then
+            cp "$(dirname "$SEOTO_CORE")"/{wintun.dll,WINTUN-LICENSE.txt} target/verified/
+          fi
+      - uses: actions/upload-artifact@v4
+        if: "!startsWith(github.ref_name, 'development/')"
+        with:
+          name: seoto-${{ matrix.target }}
+          path: target/verified/*
+          if-no-files-found: error
+          retention-days: 7

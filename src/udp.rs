@@ -42,7 +42,6 @@ pub enum Reply {
     Shadowsocks(std::sync::Weak<UdpSocket>, Arc<crate::ss_server::Server>),
     Vmess(Box<meow_proxy::vmess::server::Writer<TcpStream>>),
     Tuic(Arc<crate::tuic_server::Link>),
-    #[cfg(target_os = "macos")]
     Tun(Arc<lwip::UdpSendHalf>, SocketAddr),
 }
 type Key = (SocketAddr, SmolStr, u16);
@@ -113,7 +112,6 @@ impl Reply {
             Self::Socks(socket) => {
                 try_socks(socket, key.0, socks_in_place(scratch, &key.1, key.2, n)?)
             }
-            #[cfg(target_os = "macos")]
             Self::Tun(sender, dst) => {
                 // On saturation the queue hasn't consumed the datagram.
                 // Keep this flow and wait outside the thread-local borrow.
@@ -148,7 +146,6 @@ impl Reply {
                 }
                 socket.writable().await?;
             },
-            #[cfg(target_os = "macos")]
             Self::Tun(sender, dst) => sender.send_to_wait(data, dst, &key.0).await?,
         }
         Ok(())
@@ -183,7 +180,6 @@ impl Flows {
             udp_timeout: IDLE_TIMEOUT,
         }
     }
-    #[cfg(target_os = "macos")]
     pub fn with_udp_timeout(mut self, timeout: Duration) -> Self {
         self.udp_timeout = timeout;
         self
@@ -343,7 +339,6 @@ async fn session(
         Reply::Shadowsocks(..) => ConnType::Shadowsocks,
         Reply::Vmess(_) => ConnType::Vmess,
         Reply::Tuic(_) => ConnType::Tuic,
-        #[cfg(target_os = "macos")]
         Reply::Tun(..) => ConnType::Tun,
     };
     let (conn, addr, flow) = meow_common::dial::with_dial_deadline(

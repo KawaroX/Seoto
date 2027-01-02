@@ -21,10 +21,12 @@ pub(super) fn plan(
 ) -> Result<Vec<Ipv4Net>> {
     let reserved = ["0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/3"];
     let mut holes = Vec::new();
-    for cidr in reserved
-        .into_iter()
-        .chain(exclusions.iter().map(String::as_str))
-    {
+    for cidr in reserved.into_iter().chain(
+        exclusions
+            .iter()
+            .filter(|s| !s.contains(':'))
+            .map(String::as_str),
+    ) {
         let hole = cidr
             .parse::<Ipv4Net>()
             .context("invalid IPv4 tun.route-exclude-address")?
@@ -46,6 +48,7 @@ pub(super) fn plan(
     } else {
         let requested = inclusions
             .iter()
+            .filter(|s| !s.contains(':'))
             .map(|s| {
                 s.parse::<Ipv4Net>()
                     .map(|n| n.trunc())
@@ -109,6 +112,7 @@ impl Table {
         let [link] = self.defaults.as_slice() else {
             anyhow::bail!("expected one unscoped IPv4 default route")
         };
+        #[cfg(target_os = "macos")]
         ensure!(
             link.index != 0
                 && ["en", "bridge", "bond", "vlan"].iter().any(|&prefix| {
@@ -117,6 +121,14 @@ impl Table {
                         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
                 }),
             "cannot identify a physical default interface, refusing auto-route"
+        );
+        #[cfg(not(target_os = "macos"))]
+        ensure!(
+            link.index != 0
+                && !link.name.is_empty()
+                && link.name != "lo"
+                && !link.name.to_ascii_lowercase().contains("loopback"),
+            "invalid default interface"
         );
         Ok(link)
     }
@@ -210,17 +222,74 @@ impl System for Darwin {
 }
 
 #[cfg(target_os = "macos")]
+use Darwin as Native;
+#[cfg(not(target_os = "macos"))]
+pub(super) struct Native;
+
+#[cfg(not(target_os = "macos"))]
+impl System for Native {
+    fn table(&self) -> Result<Table> {
+        let mut result = Table::default();
+        let mut best = None;
+        for route in route_manager::RouteManager::new()?.list()? {
+            #[cfg(target_os = "linux")]
+            if route.table() != 254 {
+                continue;
+            }
+            let IpAddr::V4(ip) = route.destination() else {
+                continue;
+            };
+            let index = route.if_index().unwrap_or_default();
+            if route.prefix() != 0 {
+                result
+                    .entries
+                    .push((Ipv4Net::new(ip, route.prefix())?.trunc(), index));
+                continue;
+            }
+            let metric = route.metric().unwrap_or_default();
+            #[cfg(windows)]
+            let metric = metric.saturating_add(
+                meow_common::outbound_iface::interface_metric_v4(index).unwrap_or(u32::MAX),
+            );
+            // Preserve the current route on ties by using the kernel's order.
+            if best.is_some_and(|cost| cost <= metric) {
+                continue;
+            }
+            best = Some(metric);
+            result.defaults = vec![Uplink {
+                name: route.if_name().cloned().unwrap_or_default(),
+                index,
+                gateway: route.gateway(),
+            }];
+        }
+        Ok(result)
+    }
+
+    fn change(&self, add: bool, net: Ipv4Net, index: u32) -> Result<()> {
+        let mut manager = route_manager::RouteManager::new()?;
+        let route =
+            route_manager::Route::new(net.network().into(), net.prefix_len()).with_if_index(index);
+        // Netlink CREATE|EXCL and CreateIpForwardEntry2 never replace a
+        // concurrent route. Removal includes the exact device index.
+        if add {
+            manager.add(&route)?;
+        } else {
+            manager.delete(&route)?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn physical(predecessor: u32, pool: Option<Ipv4Net>) -> Result<Uplink> {
-    let table = Darwin.table()?;
+    let table = Native.table()?;
     // During staging only, a manual-route predecessor can still own the
     // peer host route. At activation the old registration has been dropped.
     table.check_conflicts(predecessor, pool)?;
     table.uplink().cloned()
 }
 
-#[cfg(target_os = "macos")]
 pub(super) fn ensure_manual_device_available(control: Ipv4Net) -> Result<()> {
-    let table = Darwin.table()?;
+    let table = Native.table()?;
     ensure!(
         !table.entries.iter().any(|(net, _)| {
             // A manually selected /30 may sit under another tunnel's
@@ -319,15 +388,14 @@ impl<S: System> Drop for Owned<S> {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub(super) fn install(
     index: u32,
     inclusions: &[String],
     exclusions: &[String],
     pool: Option<Ipv4Net>,
     physical: &str,
-) -> Result<Owned<Darwin>> {
-    Owned::apply(Darwin, index, inclusions, exclusions, pool, physical)
+) -> Result<Owned<Native>> {
+    Owned::apply(Native, index, inclusions, exclusions, pool, physical)
 }
 
 #[cfg(test)]

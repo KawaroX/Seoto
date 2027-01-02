@@ -1435,7 +1435,7 @@ mod tests {
             v6["tun"]["inet6-address"]
         );
         p.tun.enable = true;
-        assert!(tun::validate(&p.tun).is_err());
+        tun::validate(&p.tun).unwrap();
         assert!(parse("tun: {inet6-address: ['127.0.0.1/8']}").is_err());
     }
 
