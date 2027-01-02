@@ -154,6 +154,63 @@ fn apply(p: &mut Profile, changes: &Value) -> Result<()> {
     }
     Ok(())
 }
+fn validate_interface(name: Option<&str>, opts: &Options) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if opts.tun_fd.is_some() {
+        ensure!(
+            name.is_some_and(|n| !n.is_empty()),
+            "an inherited utun requires an outbound interface-name"
+        );
+    }
+    if let Some(name) = name {
+        #[cfg(windows)]
+        if !name.is_empty() {
+            ensure!(
+                !name.contains('\0') && name.encode_utf16().count() <= 256,
+                "invalid interface-name"
+            );
+            if !opts.offline {
+                ensure!(
+                    meow_common::outbound_iface::interface_index(name)?.is_some(),
+                    "unknown interface-name"
+                );
+            }
+        }
+        #[cfg(unix)]
+        ensure!(
+            !name.contains('\0') && name.len() < libc::IFNAMSIZ,
+            "invalid interface-name"
+        );
+        #[cfg(unix)]
+        if !opts.offline && !name.is_empty() {
+            let c = std::ffi::CString::new(name)?;
+            // SAFETY: c is a valid NUL-terminated name for the duration of the call.
+            ensure!(
+                unsafe { libc::if_nametoindex(c.as_ptr()) } != 0,
+                "unknown interface-name"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn leased_interface_patch<'a>(delta: &'a Value, opts: &Options) -> Result<Option<&'a str>> {
+    if opts.tun_fd.is_none()
+        || !delta
+            .as_object()
+            .is_some_and(|m| m.len() == 1 && m.contains_key("interface-name"))
+    {
+        return Ok(None);
+    }
+    let name = delta["interface-name"]
+        .as_str()
+        .context("invalid interface-name")?
+        .trim();
+    validate_interface(Some(name), opts)?;
+    Ok(Some(name))
+}
+
 fn configure(p: &mut Profile, opts: &Options) -> Result<()> {
     p.tun.normalize();
     #[cfg(not(target_os = "macos"))]
@@ -188,12 +245,6 @@ fn configure(p: &mut Profile, opts: &Options) -> Result<()> {
     #[cfg(target_os = "macos")]
     if let Some(fd) = opts.tun_fd {
         p.tun.inherit(fd)?;
-        ensure!(
-            p.interface_name
-                .as_deref()
-                .is_some_and(|name| !name.trim().is_empty()),
-            "an inherited utun requires an outbound interface-name"
-        );
     }
     if opts.compat && p.tun.enable && matches!(p.tun.stack.as_str(), "mips" | "system" | "gvisor") {
         control::log("warning", || {
@@ -202,35 +253,9 @@ fn configure(p: &mut Profile, opts: &Options) -> Result<()> {
         p.tun.stack = "lwip".into();
     }
     if let Some(name) = &mut p.interface_name {
-        *name = name.trim().to_string();
-        #[cfg(windows)]
-        if !name.is_empty() {
-            ensure!(
-                !name.contains('\0') && name.encode_utf16().count() <= 256,
-                "invalid interface-name"
-            );
-            if !opts.offline {
-                ensure!(
-                    meow_common::outbound_iface::interface_index(name)?.is_some(),
-                    "unknown interface-name"
-                );
-            }
-        }
-        #[cfg(unix)]
-        ensure!(
-            !name.contains('\0') && name.len() < libc::IFNAMSIZ,
-            "invalid interface-name"
-        );
-        #[cfg(unix)]
-        if !opts.offline && !name.is_empty() {
-            let c = std::ffi::CString::new(name.as_str())?;
-            // SAFETY: c is a valid NUL-terminated name for the duration of the call.
-            ensure!(
-                unsafe { libc::if_nametoindex(c.as_ptr()) } != 0,
-                "unknown interface-name"
-            );
-        }
+        *name = name.trim().to_owned();
     }
+    validate_interface(p.interface_name.as_deref(), opts)?;
     p.tun.fake_pool = p.dns.fake_pool()?;
     tun::validate(&p.tun)?;
 
@@ -493,6 +518,8 @@ pub struct Runtime {
     options: Options,
     controller: Endpoint,
     failed: mpsc::UnboundedSender<anyhow::Error>,
+    #[cfg(target_os = "macos")]
+    pub(crate) leased_uplink: tokio::sync::Notify,
     reschedule: tokio::sync::Notify,
     geo_reschedule: tokio::sync::Notify,
     geo_busy: Mutex<()>,
@@ -824,6 +851,9 @@ impl Runtime {
                 stored.processors_per_channel = cfg.processors_per_channel;
             }
         }
+        #[cfg(target_os = "macos")]
+        let switched = self.options.tun_fd.is_some()
+            && self.state.read().unwrap().settings["interface-name"] != next["interface-name"];
         meow_common::set_global_interface_name(p.interface_name.as_deref());
         meow_common::dial::set_tcp_concurrent(p.tcp_concurrent);
         meow_common::set_global_ua(Some(p.global_ua.as_deref().unwrap_or("clash.meta/Seoto")));
@@ -841,6 +871,10 @@ impl Runtime {
             engine: e.clone(),
             settings: next,
         };
+        #[cfg(target_os = "macos")]
+        if switched {
+            self.leased_uplink.notify_one();
+        }
         tuic.commit(&mut d.tuic, self).await;
         if let Some(tx) = enable {
             let _ = tx.send(());
@@ -937,6 +971,19 @@ impl Runtime {
                 }
             }
             merge(&mut changes, &delta);
+            // A leased utun follows the client's network notifications. Rebuilding
+            // providers here could block recovery on a fetch via the old interface.
+            #[cfg(target_os = "macos")]
+            if let Some(name) = leased_interface_patch(&delta, &this.options)? {
+                let mut live = this.state.write().unwrap();
+                if live.settings["interface-name"] != name {
+                    meow_common::set_global_interface_name(Some(name));
+                    live.settings["interface-name"] = name.into();
+                    this.leased_uplink.notify_one();
+                }
+                d.patch = changes;
+                return Ok(());
+            }
             // Changing only mode or verbosity must not disturb timers or reparse YAML.
             if delta.as_object().is_some_and(|o| {
                 o.keys()
@@ -1347,6 +1394,8 @@ pub async fn run(opts: Options, secondary: Option<tokio::runtime::Handle>) -> Re
             ..Default::default()
         }),
         failed,
+        #[cfg(target_os = "macos")]
+        leased_uplink: Default::default(),
         reschedule: Default::default(),
         geo_reschedule: Default::default(),
         geo_busy: Mutex::new(()),
@@ -1441,6 +1490,21 @@ mod tests {
         use std::os::fd::AsRawFd;
         let (s, _) = std::os::unix::net::UnixStream::pair().unwrap();
         assert!(tun::check_inherited(s.as_raw_fd()).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_valid_single_interface_patches_can_skip_reloading_a_leased_tunnel() {
+        let mut opts = Options::default();
+        let delta = json!({"interface-name":" lo0 "});
+        assert_eq!(leased_interface_patch(&delta, &opts).unwrap(), None);
+        opts.tun_fd = Some(100);
+        assert_eq!(leased_interface_patch(&delta, &opts).unwrap(), Some("lo0"));
+        for bad in [json!("  "), json!("en\0"), json!(null), json!(false)] {
+            assert!(leased_interface_patch(&json!({"interface-name":bad}), &opts).is_err());
+        }
+        let mixed = json!({"interface-name":"lo0", "tun":{"enable":false}});
+        assert_eq!(leased_interface_patch(&mixed, &opts).unwrap(), None);
     }
 
     #[test]

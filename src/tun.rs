@@ -748,7 +748,11 @@ async fn serve(
         // the debounce sleep on every packet could lose the only link event.
         #[cfg(target_os = "macos")]
         let changed = futures::stream::repeat_with(|| async {
-            network::changed_network().await;
+            if config.inherited_fd.is_some() {
+                runtime.leased_uplink.notified().await;
+            } else {
+                network::changed_network().await;
+            }
             Ok::<_, anyhow::Error>(())
         })
         .then(|f| f);
@@ -785,7 +789,7 @@ async fn serve(
                             || crate::udp::Reply::Tun(sender.clone(), dst));
                     }
                 }
-                event = changed.next(), if config.auto_route => {
+                event = changed.next(), if config.auto_route || config.inherited_fd.is_some() => {
                     event.context("route listener closed")??;
                     if let Some(routes) = &owned {
                         #[cfg(target_os="macos")]
@@ -798,20 +802,22 @@ async fn serve(
                             link = None;
                             continue;
                         };
-                        if link.as_ref() != Some(&next) {
-                            let guard = meow_common::install_outbound_interface(&next.name)?;
-                            guard.commit();
-                            drop(binding.replace(guard));
-                            link = Some(next);
-                            let engine = runtime.current();
-                            meow_dns::update_system_nameservers(None);
-                            meow_dns::reset_pooled_connections();
-                            engine.network_changed();
-                            // New datagrams must not use an old scoped socket.
-                            // Existing TCP tasks stay attached to their engine.
-                            flows = crate::udp::Flows::new(runtime.clone()).with_udp_timeout(udp_timeout);
+                        if link.as_ref() == Some(&next) {
+                            continue;
                         }
+                        let guard = meow_common::install_outbound_interface(&next.name)?;
+                        guard.commit();
+                        drop(binding.replace(guard));
+                        link = Some(next);
                     }
+                    // A leased utun already has its new global interface set by
+                    // the controller. Both paths retire sockets on the old link.
+                    let engine = runtime.current();
+                    meow_dns::update_system_nameservers(None);
+                    meow_dns::reset_pooled_connections();
+                    engine.network_changed();
+                    // Existing TCP tasks stay attached to their engine.
+                    flows = crate::udp::Flows::new(runtime.clone()).with_udp_timeout(udp_timeout);
                 }
                 done = tasks.join_next(), if !tasks.is_empty() => {
                     if let Some(result) = done { result.context("TUN TCP task panicked")?; }

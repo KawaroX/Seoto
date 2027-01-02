@@ -243,6 +243,7 @@ Windows 和 Linux 的备份位于内核目录下的 `.seoto-verge`。如自动�
 ### 从 mihomo 迁移时需要注意
 
 - Seoto 实现了部分 mihomo 命令行和 API 约定。以 `mihomo`、`verge-mihomo`、`verge-mihomo-alpha` 或对应的 `.exe` 文件名启动时自动使用兼容模式，也可以显式传入 `--mihomo-compat` 或 `--compatibility`。非隔离运行时，该模式采用配置里的 LAN 和 TUN 设置。
+- macOS 上，Ebbline 通过 `--tun-fd N` 传入已打开的 utun 网卡。Ebbline 会启用 TUN，设置同号的 `tun.file-descriptor`、`tun.auto-route: false` 和出口 `interface-name`，并负责路由和系统 DNS。更换描述符需要重启内核。
 - VLESS XHTTP 支持 HTTP/1.1、HTTP/2、HTTP/3。`stream-up` 和 `packet-up` 可在 [`xhttp-opts.download-settings`](src/outbound/vless/download.rs) 中单独配置下行服务器、路径、TLS、ALPN 和连接复用。`stream-one` 共用一条流，不能指定独立下行。
 - [WireGuard](src/outbound/wireguard.rs) 支持单对端、IPv4 / IPv6、TCP / UDP、`reserved` 和远端 DNS。多对端 `peers` 和 AmneziaWG 尚未接入。[SSH](src/outbound/ssh.rs) 支持 TCP 转发、密码或内联私钥认证。使用 `host-key` 固定主机公钥，未指定时会核对运行账户的 `known_hosts`。服务账户与桌面账户可能使用不同的文件。
 - 独立运行时，开放局域网需配置和 `--allow-lan`，开启 TUN 需配置、`--tun` 及系统权限。不要同时运行两个接管默认路由的 TUN。使用 `auto-route` 时请启用 `auto-detect-interface`。Linux 需要可用的 `/dev/net/tun` 和网络管理权限。

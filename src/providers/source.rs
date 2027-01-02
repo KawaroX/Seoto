@@ -88,7 +88,9 @@ impl Http {
         let iface = if local {
             None
         } else {
-            meow_common::outbound_interface()
+            // Match the dialer: a client-managed tunnel supplies the global
+            // interface, while native auto-routing installs an owner binding.
+            meow_common::global_interface_name().or_else(meow_common::outbound_interface)
         };
         if self.client.as_ref().is_none_or(|(prev, _)| prev != &iface) {
             let builder = Client::builder()
