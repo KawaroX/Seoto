@@ -4,9 +4,11 @@ mod anytls;
 mod ech;
 mod recover;
 mod shadowsocks;
+mod ssh;
 mod stream;
 mod tuic;
 mod vless;
+mod wireguard;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use meow_common::ProxyAdapter;
@@ -99,6 +101,12 @@ pub fn build(
         dialer,
     };
     let kind = required(node, "type")?;
+    if kind == "wireguard" {
+        return wireguard::build(node, endpoint);
+    }
+    if kind == "ssh" {
+        return ssh::build(node, endpoint);
+    }
     for field in [
         "certificate",
         "private-key",

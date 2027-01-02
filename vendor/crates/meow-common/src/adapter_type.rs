@@ -24,6 +24,7 @@ pub enum AdapterType {
     /// Userspace WireGuard outbound (issue #899): vendored boringtun noise
     /// over a smoltcp TCP/IP stack, behind meow-proxy's `wireguard` feature.
     WireGuard,
+    Ssh,
     /// Native userspace Tailscale / Headscale mesh node (`type: tailscale`),
     /// behind meow-proxy's `tailscale` feature. Unconditional variant so
     /// compiled-out builds can still classify the node type cleanly.
@@ -84,6 +85,7 @@ impl fmt::Display for AdapterType {
             AdapterType::Anytls => write!(f, "AnyTLS"),
             AdapterType::Snell => write!(f, "Snell"),
             AdapterType::WireGuard => write!(f, "WireGuard"),
+            AdapterType::Ssh => write!(f, "SSH"),
             AdapterType::Tailscale => write!(f, "Tailscale"),
             AdapterType::Masque => write!(f, "Masque"),
             AdapterType::Tuic => write!(f, "Tuic"),

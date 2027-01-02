@@ -46,6 +46,7 @@ def third_party(metadata):
                "This inventory covers the pinned workspace across build targets. "
                "Some dependencies are only used during builds or on specific platforms.", ""]
     for name in ["vendor/LICENSE", "vendor/crates/meow-lwip/COPYING",
+                 "vendor/crates/meow-wireguard/LICENSE",
                  "vendor/crates/meow-anytls/LICENSE", "vendor/shadowsocks/LICENSE"]:
         texts[(ROOT / name).read_text().strip()].append(name)
     for p in sorted(metadata["packages"], key=lambda p: (p["name"],p["version"])):

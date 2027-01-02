@@ -312,11 +312,11 @@ meow-trie = { path = "crates/meow-trie", version = "0.34.1" }
 meow-anytls = { path = "crates/meow-anytls", version = "0.34.1" }
 # Vendored boringtun 0.7.1 noise module (ring replaced by RustCrypto);
 # optional, pulled in only by meow-proxy's `wireguard` feature (#899).
-meow-wireguard = { version = "0.34.1" }
+meow-wireguard = { path = "crates/meow-wireguard", version = "0.34.1" }
 # Shared smoltcp/tokio plumbing for the WG outbound pump and the WG
 # inbound listener; optional, pulled in only by `wireguard`-family
 # features.
-meow-wgstack = { version = "0.34.1" }
+meow-wgstack = { path = "crates/meow-wgstack", version = "0.34.1" }
 meow-dns = { path = "crates/meow-dns", version = "0.34.1", default-features = false }
 meow-rules = { version = "0.34.1" }
 meow-module = { version = "0.34.1" }

@@ -1,6 +1,6 @@
 [package]
 name = "seoto"
-version = "0.1.6"
+version = "0.2.0-dev.1"
 edition = "2024"
 publish = false
 
@@ -43,13 +43,22 @@ tokio-util = "0.7"
 meow-common = {path="vendor/crates/meow-common"}
 meow-trie = {path="vendor/crates/meow-trie"}
 meow-dns = {path="vendor/crates/meow-dns", features=["quic-dns"]}
-meow-proxy = {path="vendor/crates/meow-proxy",default-features=false, features=["public-suffix","vless-vision","vless-encryption","xhttp-h3","hysteria2","tuic","anytls","mux","trojan","vmess","ss","ss-obfs","ss-v2ray-plugin"]}
+meow-proxy = {path="vendor/crates/meow-proxy",default-features=false, features=["public-suffix","vless-vision","vless-encryption","xhttp-h3","hysteria2","tuic","anytls","mux","trojan","vmess","ss","ss-obfs","ss-v2ray-plugin","wireguard"]}
 meow-transport = {path="vendor/crates/meow-transport",default-features=false,features=["tls","ws","xhttp","reality","h2","grpc","httpupgrade"]}
 
-[target.'cfg(target_os="macos")'.dependencies]
+russh = {version = "=0.65.1", default-features = false, features = ["aws-lc-rs", "rsa"]}
+
+[target.'cfg(any(target_os="macos",target_os="linux",windows))'.dependencies]
 lwip = {package="meow-lwip", path="vendor/crates/meow-lwip",features=["libc-malloc"]}
 route_manager = "=0.2.16"
 tun-rs = {version="2.8",features=["async_tokio"]}
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_System_Memory", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_NetworkManagement_Ndis"] }
+
+[profile.dev]
+debug = 0
+incremental = false
 
 [patch.crates-io]
 shadowsocks = { path = "vendor/shadowsocks" }
