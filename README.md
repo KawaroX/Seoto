@@ -74,7 +74,7 @@ python3 scripts/bench.py --seoto target/compact/seoto --previous ./seoto-0.1.6 -
 | mihomo 兼容模式 | `--mihomo-compat`，支持按文件名启用 | 原生 | `--compatibility` | `--mihomo-compat`，适配 Unix 控制器 |
 | Clash Verge Rev | 三端提供 Alpha 安装与恢复工具 | 客户端内置 | 官方文档推荐使用兼容分支 | 可适配启动参数，按文件名启用需 `mihomo-bundle` |
 
-功能范围依据上述版本的源码、发布说明和文档整理。具体支持取决于编译选项和配置。表中各项独立列出，未逐一验证所有协议组合。`未确认` 表示缺少足够依据。
+功能范围依据上述版本的源码、发布说明和文档整理。具体支持取决于编译选项和配置。表中各项独立列出，未逐一验证所有协议组合。
 
 - mihomo 的 [XHTTP 传输](https://github.com/MetaCubeX/mihomo/blob/v1.19.36/transport/xhttp/client.go)、[TUN 协议栈](https://wiki.metacubex.one/config/inbound/tun/)和[控制器配置](https://wiki.metacubex.one/config/general/)。
 - clash-rs 的 [XHTTP 参数](https://docs.oxi-proxy.dev/clash/en/config/types/)、[TUN](https://docs.oxi-proxy.dev/clash/en/config/tun/) 和 [Verge 适配说明](https://docs.oxi-proxy.dev/clash/en/quick-start/gui/)。
