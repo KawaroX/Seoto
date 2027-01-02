@@ -388,6 +388,8 @@ def round_order(names, index):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--debug-log", action="store_true")
+    cli.add_argument("--previous", type=Path,
+                     help="optional previous Seoto build for a paired regression check")
     compare_args(cli)
     cli.add_argument("--all-cores", type=Path, nargs=2, metavar=("CLASH_RS", "MEOW"),
                      help="add a second benchmark pair, with paths to clash-rs and meow-rs")
@@ -411,6 +413,10 @@ def main():
     if args.wake_window and not .1 <= args.wake_window <= 3600:
         cli.error("--wake-window must be 0 or between 0.1 and 3600 seconds")
     binaries = compare_paths(args)
+    if args.previous is not None:
+        if args.only:
+            cli.error("--previous requires a paired benchmark")
+        binaries["previous"] = args.previous.resolve(strict=True)
     pairs = [list(binaries)]
     if args.all_cores:
         clash, meow = args.all_cores

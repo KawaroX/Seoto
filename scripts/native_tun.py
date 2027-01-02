@@ -3,8 +3,8 @@ import hashlib
 import http.client
 import json
 import os
-from pathlib import Path
 import secrets
+import shutil
 import signal
 import socket
 import struct
@@ -12,7 +12,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from smoke import question, exact, require
+from pathlib import Path
+
+import tun_peer
+from smoke import exact, question, require
 
 WIN = os.name == "nt"
 DEST = ("192.0.2.53", "2001:db8:18::53")
@@ -50,7 +53,7 @@ def ipc(path):
     require(buf.startswith(b"HTTP/1.1 200") and b"seoto" in buf, "Verge IPC failed")
 
 
-def run(exe, root):
+def run(exe, root, upstream, observed):
     secret = secrets.token_hex()
     with socket.socket() as server:
         server.bind(("127.0.0.1", 0))
@@ -81,10 +84,23 @@ dns:
   fake-ip-range: 198.18.0.1/16
   use-system-hosts: false
   nameserver: [127.0.0.1:9]
+proxies:
+  - name: LocalEcho
+    type: socks5
+    server: 127.0.0.1
+    port: {upstream}
+    udp: true
 rules:
+  - DST-PORT,18202,LocalEcho
   - MATCH,REJECT
 """, encoding="utf-8")
-    args = [exe, "--verbose", "--mihomo-compat", "-d", str(root), "-f", str(config),
+    # Use the same filename and launch flags as the service. Explicit
+    # --mihomo-compat would hide a broken basename detector.
+    alpha = root / ("verge-mihomo-alpha.exe" if WIN else "verge-mihomo-alpha")
+    shutil.copy2(exe,alpha)
+    if WIN:
+        shutil.copy2(Path(exe).with_name("wintun.dll"), root / "seoto-wintun-0.14.1.dll")
+    args = [str(alpha), "-d", str(root), "-f", str(config),
             "-ext-ctl-pipe" if WIN else "-ext-ctl-unix", path]
     subprocess.run(args + ["-t"], check=True)
     child = subprocess.Popen(args, env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WIN else 0)
@@ -122,6 +138,7 @@ rules:
                 replies.add(dns(address, tcp))
                 print("PASS", address, "TCP" if tcp else "UDP", flush=True)
         require(len(replies) == 1, "dual-stack mapping diverged")
+        tun_peer.transfers(DEST, next(iter(replies)), observed)
         api("PATCH", '{"tun":{"enable":false}}')
         require(not api("GET")["tun"]["enable"], "failed to disable TUN")
         if sys.platform == "linux":
@@ -150,5 +167,5 @@ rules:
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="seoto-net-") as temp:
-        run(str(Path(sys.argv[1]).resolve(strict=True)), Path(temp))
+    with tempfile.TemporaryDirectory(prefix="seoto-net-") as temp, tun_peer.peer(DEST) as (port, observed):
+        run(str(Path(sys.argv[1]).resolve(strict=True)), Path(temp).resolve(), port, observed)
