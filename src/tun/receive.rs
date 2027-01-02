@@ -138,15 +138,18 @@ fn packet_iov(
     ]
 }
 
-fn ipv4_len(family: [u8; PREFIX], wire_len: usize, payload: &[u8]) -> usize {
-    if wire_len <= PREFIX
-        || wire_len > payload.len() + PREFIX
-        || u32::from_be_bytes(family) != libc::AF_INET as u32
-        || payload[0] >> 4 != 4
-    {
+fn packet_len(family: [u8; PREFIX], wire_len: usize, payload: &[u8]) -> usize {
+    if wire_len <= PREFIX || wire_len > payload.len() + PREFIX {
         return 0;
     }
-    wire_len - PREFIX
+    // Darwin includes a big-endian family in each utun frame. Never pass
+    // a mismatched or unrecognized frame to lwIP, even in mixed batches.
+    let af = u32::from_be_bytes(family);
+    match payload[0] >> 4 {
+        4 if af == libc::AF_INET as u32 => wire_len - PREFIX,
+        6 if af == libc::AF_INET6 as u32 => wire_len - PREFIX,
+        _ => 0,
+    }
 }
 
 pub fn single(fd: RawFd, payload: &mut [u8]) -> io::Result<usize> {
@@ -161,7 +164,7 @@ pub fn single(fd: RawFd, payload: &mut [u8]) -> io::Result<usize> {
     if n == 0 {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    Ok(ipv4_len(family, n as usize, payload))
+    Ok(packet_len(family, n as usize, payload))
 }
 
 // Keep syscall descriptors off the single-packet path and out of the
@@ -195,7 +198,7 @@ fn burst(fd: RawFd, page: &mut [u8], mtu: usize, slots: usize) -> io::Result<(Ba
     for i in 0..n {
         let frame = &messages[i];
         let start = i * mtu;
-        let len = ipv4_len(families[i], frame.len, &page[start..start + mtu]);
+        let len = packet_len(families[i], frame.len, &page[start..start + mtu]);
         if len == 0 || frame.header.msg_flags & libc::MSG_TRUNC != 0 {
             continue;
         }
@@ -299,22 +302,25 @@ mod tests {
         tx.connect(rx.local_addr().unwrap()).unwrap();
         let family = (libc::AF_INET as u32).to_be_bytes();
         let mut sent = Vec::new();
-        for (i, len) in [61usize, 0, 1280, 89, 80, 1500, 43].into_iter().enumerate() {
+        for (i, len) in [61usize, 0, 1280, 89, 80, 1500, 43, 92]
+            .into_iter()
+            .enumerate()
+        {
             let mut frame = family.to_vec();
-            if i == 3 {
+            if matches!(i, 3 | 7) {
                 frame = (libc::AF_INET6 as u32).to_be_bytes().to_vec();
             }
             frame.resize(len + PREFIX, i as u8);
             if len > 0 {
-                frame[PREFIX] = if i == 4 { 0x60 } else { 0x45 };
+                frame[PREFIX] = if matches!(i, 4 | 7) { 0x60 } else { 0x45 };
             }
-            if matches!(i, 0 | 2 | 6) {
+            if matches!(i, 0 | 2 | 6 | 7) {
                 sent.push(frame[PREFIX..].to_vec());
             }
             tx.send(&frame).unwrap();
         }
         let mut packets = Vec::new();
-        let mut left = 7;
+        let mut left = 8;
         let mut page = [0; 16 * 1024];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while left > 0 {
