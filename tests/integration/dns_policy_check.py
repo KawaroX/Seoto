@@ -9,7 +9,6 @@ import tempfile
 import threading
 from controller_check import Controller
 from smoke import LOCAL, bound, check_tcp, mock_dns, question, require, resolve
-import probe
 
 
 def run(binary):
@@ -97,5 +96,5 @@ def run(binary):
 
 if __name__=='__main__':
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('--seoto', type=Path, default=probe.BINARY)
+    cli.add_argument('--seoto', type=Path, default=Path("target/compact/seoto"))
     run(cli.parse_args().seoto.resolve(strict=True))

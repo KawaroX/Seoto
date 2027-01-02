@@ -1,0 +1,2 @@
+# Keep the integration harness public and runnable, separate from product code.
+tests/integration/*.py -linguist-detectable

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline loopback integration tests for Seoto. No installed profiles or routes.
 
-Run from the repository root with python3 scripts/smoke.py [--seoto PATH].
+Run from the repository root with python3 tests/integration/smoke.py [--seoto PATH].
 The test starts a fresh process using a synthetic profile, local TCP/UDP
 destinations, a mock DNS upstream and a controller with a throwaway secret.
 """

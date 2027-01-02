@@ -1,10 +1,12 @@
 """Alpha installation tests using a synthetic, disposable Verge directory."""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import verge_desktop as installer
 
 

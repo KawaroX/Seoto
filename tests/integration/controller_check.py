@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a disposable controller, DNS and traffic regression with no system changes.
 
-Usage from the repository root: python3 scripts/controller_check.py [--seoto PATH].
+Usage from the repository root: python3 tests/integration/controller_check.py [--seoto PATH].
 Only synthetic files, private Unix sockets and loopback destinations are used.
 """
 import argparse

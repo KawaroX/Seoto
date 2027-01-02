@@ -28,3 +28,13 @@ __pycache__/
 .envrc
 
 !vendor/crates/meow-transport/src/tls/testdata/emudhra-g3-compromised.pem
+
+# Local tools that read the active desktop subscription and their exports.
+/scripts/probe.py
+/scripts/ech_live_check.py
+/scripts/reload_bench.py
+/scripts/local/
+/profiles/
+/providers/
+/subscription*.yaml
+/subscription*.yml

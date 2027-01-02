@@ -95,17 +95,25 @@ jobs:
           echo "SEOTO_CORE=$core" >> "$GITHUB_ENV"
       - name: Test the exact artifact without a subscription
         shell: bash
-        run: python3 scripts/smoke.py --seoto "$SEOTO_CORE"
+        run: python3 tests/integration/smoke.py --seoto "$SEOTO_CORE"
       - name: Test transactional Alpha updates and recovery
         shell: bash
-        run: python3 -B scripts/test_verge_desktop.py
+        run: python3 -B tests/integration/test_verge_desktop.py
+      - name: Test macOS fallback installer rollback
+        if: runner.os == 'macOS'
+        run: python3 -B tests/integration/test_verge_install.py
       - name: Verify Wintun redistributable
         if: runner.os == 'Windows' && inputs.candidate_run == ''
         shell: bash
         run: python3 scripts/wintun.py "$(dirname "$SEOTO_CORE")"
       - name: Check the release binary under its Verge Alpha filename
         shell: bash
-        run: python3 -B scripts/alpha_check.py "$SEOTO_CORE"
+        run: python3 -B tests/integration/alpha_check.py "$SEOTO_CORE"
+      - name: Exercise the Linux service helper and refusal rollback offline
+        if: runner.os == 'Linux'
+        run: |
+          CARGO_BIN_EXE_seoto="$PWD/$SEOTO_CORE" rustc --edition 2024 --test tests/verge.rs -o target/verge-tests
+          sudo unshare --net -- "$PWD/target/verge-tests" --include-ignored
       - name: Native TUN and controller lifecycle (Linux namespace)
         if: runner.os == 'Linux'
         run: |
@@ -115,15 +123,15 @@ jobs:
             ip address add 10.77.0.2/24 dev eth0
             ip link set eth0 up
             ip route add default via 10.77.0.1
-            python3 -B scripts/native_tun.py "$1"
+            python3 -B tests/integration/native_tun.py "$1"
           ' launcher "$SEOTO_CORE"
       - name: Native TUN and controller lifecycle (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: python -B scripts/native_tun.py $env:SEOTO_CORE
+        run: python -B tests/integration/native_tun.py $env:SEOTO_CORE
       - name: Native TUN and controller lifecycle (macOS)
         if: runner.os == 'macOS'
-        run: sudo "$(command -v python3)" -B scripts/native_tun.py "$SEOTO_CORE"
+        run: sudo "$(command -v python3)" -B tests/integration/native_tun.py "$SEOTO_CORE"
       - name: Stage tested binaries
         if: inputs.candidate_run == ''
         shell: bash

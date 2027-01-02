@@ -11,6 +11,9 @@ from unittest.mock import patch
 
 from smoke import require
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+
 
 def check(exe):
     with tempfile.TemporaryDirectory(prefix="seoto-stage-") as tmp:
@@ -39,7 +42,7 @@ def check(exe):
                 / "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"
             )
             config.parent.mkdir(parents=True)
-            shutil.copyfile(Path(__file__).resolve().parents[1] / "example.yaml", config)
+            shutil.copyfile(ROOT / "example.yaml", config)
 
             def action(command):
                 with (
@@ -68,14 +71,20 @@ def check(exe):
             env = dict(os.environ, HOME=str(root), PATH=str(source))
             result = subprocess.run(
                 [str(packaged), "verge", command, "--dir", str(app)],
-                cwd=root, env=env, timeout=120, capture_output=True, text=True,
+                cwd=root,
+                env=env,
+                timeout=120,
+                capture_output=True,
+                text=True,
             )
-            require((result.returncode == 0) == success,
-                    f"native {command}: {result.returncode} {result.stderr[:450]}")
-            require(stable.read_bytes()==b"stable", "stable core changed")
+            require(
+                (result.returncode == 0) == success,
+                f"native {command}: {result.returncode} {result.stderr[:450]}",
+            )
+            require(stable.read_bytes() == b"stable", "stable core changed")
 
         native("check")
-        require(alpha.read_bytes()==b"previous", "native check wrote to Alpha")
+        require(alpha.read_bytes() == b"previous", "native check wrote to Alpha")
         native("restore", False)
         manifest = source / "seoto.sha256"
         valid = manifest.read_bytes()
@@ -85,15 +94,17 @@ def check(exe):
         require(alpha.read_bytes() == b"previous", "bad package overwrote Alpha")
         native("install")
         native("install")
-        require(hashlib.sha256(alpha.read_bytes()).hexdigest()==sha, "wrong native installation")
+        require(hashlib.sha256(alpha.read_bytes()).hexdigest() == sha, "wrong native installation")
         alpha.write_bytes(b"replaced by another application")
         native("restore", False)
-        require(alpha.read_bytes()==b"replaced by another application", "overwrote third-party Alpha")
+        require(alpha.read_bytes() == b"replaced by another application", "overwrote third-party Alpha")
         shutil.copy2(packaged, alpha)
         native("restore")
-        require(alpha.read_bytes()==b"previous", "native restore lost the original")
+        require(alpha.read_bytes() == b"previous", "native restore lost the original")
         require(not (app / "seoto-wintun-0.14.1.dll").exists(), "driver not restored")
-        print("PASS native check, integrity, repeated install, concurrent change and restore",flush=True)
+        print(
+            "PASS native check, integrity, repeated install, concurrent change and restore", flush=True
+        )
 
         action("check")
         require(alpha.read_bytes() == b"previous", "check changed the original")
@@ -109,7 +120,7 @@ def check(exe):
         require(alpha.read_bytes() == b"previous", "native restore of Python install failed")
         native("install")
         action("restore")
-        print("PASS native and Python backups work in both directions",flush=True)
+        print("PASS native and Python backups work in both directions", flush=True)
         require(
             alpha.read_bytes() == b"previous" and stable.read_bytes() == b"stable", "rollback failed"
         )
